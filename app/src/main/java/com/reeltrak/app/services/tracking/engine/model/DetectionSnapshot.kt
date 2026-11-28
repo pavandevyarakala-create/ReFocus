@@ -26,8 +26,15 @@ data class SemanticFingerprint(
     val primaryIdentifier: String = "",
     val secondaryIdentifier: String = "",
     val auxiliaryIdentifier: String = "",
-    val platform: String = ""
+    val platform: String = "",
+    val transitionToken: Long = 0L
 ) {
+    val rawAuxiliary: String
+        get() = if (auxiliaryIdentifier.contains("#tok:")) auxiliaryIdentifier.substringBefore("#tok:") else auxiliaryIdentifier
+
+    val effectiveTransitionToken: Long
+        get() = if (transitionToken > 0L) transitionToken else if (auxiliaryIdentifier.contains("#tok:")) auxiliaryIdentifier.substringAfter("#tok:").toLongOrNull() ?: 0L else 0L
+
     val isEmpty: Boolean
         get() = primaryIdentifier.isBlank() && secondaryIdentifier.isBlank() && auxiliaryIdentifier.isBlank()
 
@@ -37,14 +44,27 @@ data class SemanticFingerprint(
      * Prevents creator-only or ambiguous identities from being persisted as universal identifiers.
      */
     val isReliableForPersistence: Boolean
-        get() = !isEmpty && primaryIdentifier.isNotBlank() && (secondaryIdentifier.isNotBlank() || auxiliaryIdentifier.isNotBlank())
+        get() = !isEmpty && primaryIdentifier.isNotBlank() && (secondaryIdentifier.isNotBlank() || rawAuxiliary.isNotBlank())
+
+    val deduplicationKey: String
+        get() {
+            val normCreator = primaryIdentifier.trim().lowercase()
+            val normCaption = secondaryIdentifier.trim().lowercase().take(80)
+            return if (normCreator.isNotEmpty()) {
+                "$platform:$normCreator:$normCaption"
+            } else if (normCaption.isNotEmpty()) {
+                "$platform:$normCaption"
+            } else {
+                "$platform:$rawAuxiliary"
+            }
+        }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is SemanticFingerprint) return false
         if (primaryIdentifier != other.primaryIdentifier) return false
         if (secondaryIdentifier != other.secondaryIdentifier) return false
-        if (auxiliaryIdentifier != other.auxiliaryIdentifier) return false
+        if (rawAuxiliary != other.rawAuxiliary) return false
         // Only enforce platform differentiation if both fingerprints declare non-empty platforms
         if (platform.isNotEmpty() && other.platform.isNotEmpty() && !platform.equals(other.platform, ignoreCase = true)) {
             return false
@@ -55,7 +75,7 @@ data class SemanticFingerprint(
     override fun hashCode(): Int {
         var result = primaryIdentifier.hashCode()
         result = 31 * result + secondaryIdentifier.hashCode()
-        result = 31 * result + auxiliaryIdentifier.hashCode()
+        result = 31 * result + rawAuxiliary.hashCode()
         return result
     }
 
@@ -266,8 +286,9 @@ data class SemanticFingerprint(
         return SemanticFingerprint(
             primaryIdentifier = if (this.primaryIdentifier.isNotEmpty()) this.primaryIdentifier else other.primaryIdentifier,
             secondaryIdentifier = if (this.secondaryIdentifier.isNotEmpty()) this.secondaryIdentifier else other.secondaryIdentifier,
-            auxiliaryIdentifier = if (this.auxiliaryIdentifier.isNotEmpty()) this.auxiliaryIdentifier else other.auxiliaryIdentifier,
-            platform = if (this.platform.isNotEmpty()) this.platform else other.platform
+            auxiliaryIdentifier = if (this.rawAuxiliary.isNotEmpty()) this.rawAuxiliary else other.rawAuxiliary,
+            platform = if (this.platform.isNotEmpty()) this.platform else other.platform,
+            transitionToken = if (this.effectiveTransitionToken > 0L) this.effectiveTransitionToken else other.effectiveTransitionToken
         )
     }
 }
@@ -284,7 +305,10 @@ data class DetectionSnapshot(
     val nodeCount: Int = 0,
     val isInternalOverlay: Boolean = false,
     val internalOverlayKind: InternalOverlayKind = InternalOverlayKind.NONE,
-    val feedTransitionToken: Long = 0L
+    val feedTransitionToken: Long = 0L,
+    val inForwardGesture: Boolean = false,
+    val hasConfirmedNonReelSurface: Boolean = false,
+    val isExcludedAd: Boolean = false
 ) {
     companion object {
         internal fun defaultElapsedRealtime(): Long {

@@ -42,12 +42,20 @@ data class AuthorizationToken(
             return false
         }
 
-        // 2. Application integrity check: token must match current app signature & package digest
+        // 2. Application integrity check: token must match canonical Play App Signing digest,
+        // and running device must be signed by an authorized release certificate (Play or Upload).
+        val isDeviceReleaseSigned = (
+            currentIntegrityDigest == AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST ||
+            currentIntegrityDigest == AppIntegrityManager.EXPECTED_RELEASE_INTEGRITY_DIGEST
+        )
+        val isLeasePlaySigned = integrityDigest == AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST
+
         val isDigestValid = integrityDigest == "*" ||
-            integrityDigest == currentIntegrityDigest ||
+            (isLeasePlaySigned && isDeviceReleaseSigned) ||
             (com.reeltrak.app.BuildConfig.DEBUG && (
-                integrityDigest == AppIntegrityManager.EXPECTED_RELEASE_INTEGRITY_DIGEST ||
-                integrityDigest == AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST
+                integrityDigest == currentIntegrityDigest ||
+                integrityDigest == AppIntegrityManager.DEV_TEST_INTEGRITY_DIGEST ||
+                currentIntegrityDigest == AppIntegrityManager.DEV_TEST_INTEGRITY_DIGEST
             ))
         if (!isDigestValid || integrityDigest.isBlank()) {
             return false

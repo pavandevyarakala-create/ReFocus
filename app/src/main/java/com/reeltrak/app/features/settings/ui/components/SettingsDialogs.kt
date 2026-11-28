@@ -65,7 +65,7 @@ fun DailyLimitSelectionDialog(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Text(
-                    text = "Set your maximum daily reels threshold. Re:Focus will enforce viewing limits once reached.",
+                    text = "Set your maximum daily reels threshold. Ticks will enforce viewing limits once reached.",
                     style = ReFocusTheme.Typography.Body,
                     color = colors.inkSecondary,
                     textAlign = TextAlign.Center
@@ -326,7 +326,7 @@ fun UninstallConfirmationDialog(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "Uninstall Re:Focus?",
+                    text = "Uninstall Ticks?",
                     style = ReFocusTheme.Typography.Headline.copy(fontSize = 20.sp),
                     color = colors.inkPrimary,
                     textAlign = TextAlign.Center

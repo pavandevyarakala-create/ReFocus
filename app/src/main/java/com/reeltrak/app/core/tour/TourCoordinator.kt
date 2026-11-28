@@ -62,56 +62,59 @@ class TourCoordinator {
         TourStep(
             id = "reel_counter_limit",
             targetId = TourTargets.HERO_PROGRESS_CARD,
-            title = "Reel Counter & Daily Limit",
-            description = "Track your scrolled reels in real time and customize your daily goal. Tap the limit to adjust your daily allowance.",
+            title = "Your Scroll, Your Rules",
+            description = "Track your scrolled reels in real time. Set a daily goal whenever you're ready to keep scrolling in check.",
             targetScreenRoute = "dashboard",
             preferredPosition = TooltipPosition.BELOW
         ),
         TourStep(
             id = "strict_mode",
             targetId = TourTargets.STRICT_MODE_CARD,
-            title = "Strict Mode",
-            description = "Lock down your limits! Once enabled, strict mode cannot be bypassed until tomorrow.",
+            title = "Time to Lock In",
+            description = "Strict Mode takes things up a notch. It closes reel feeds when you hit your limit so you don't scroll on autopilot.",
             targetScreenRoute = "dashboard",
             preferredPosition = TooltipPosition.BELOW
         ),
         TourStep(
             id = "today_status",
             targetId = TourTargets.LIVE_TODAYS_STATUS,
-            title = "Today's Status & Feeds",
-            description = "Quick breakdown of your active reel watching sessions across Instagram and YouTube.",
+            title = "Platform Breakdown",
+            description = "A quick check on your scrolling pace across Instagram and YouTube.",
             targetScreenRoute = "dashboard",
             preferredPosition = TooltipPosition.ABOVE
         ),
         TourStep(
             id = "analytics",
             targetId = TourTargets.ANALYTICS_TAB,
-            title = "Analytics & Trends",
-            description = "Review your lifetime reels, daily averages, and weekly scroll patterns over time.",
+            title = "Scroll Insights",
+            description = "Discover your lifetime reels, daily averages, and habits as you take control of your time.",
             targetScreenRoute = "dashboard", // Highlights the bottom nav tab
             preferredPosition = TooltipPosition.ABOVE
         ),
         TourStep(
             id = "calendar_history",
             targetId = TourTargets.CALENDAR_TAB,
-            title = "Habit Calendar & Streaks",
-            description = "Track your daily consistency, earn achievement badges, and review past history.",
+            title = "Streaks & Milestones",
+            description = "Hit your scrolling goals to build your streak and unlock milestone badges.",
             targetScreenRoute = "dashboard", // Highlights the bottom nav tab
             preferredPosition = TooltipPosition.ABOVE
         ),
         TourStep(
             id = "settings",
             targetId = TourTargets.SETTINGS_TAB,
-            title = "Settings & Subscription",
-            description = "Manage notifications, view your active subscription status, restore cloud backups, or replay this tour anytime.",
+            title = "Your Preferences",
+            description = "Tune notifications, customize appearance, or replay this guide anytime.",
             targetScreenRoute = "dashboard", // Highlights the bottom nav tab
             preferredPosition = TooltipPosition.ABOVE
         )
     )
 
     fun registerTarget(targetId: String, bounds: Rect) {
+        if (_targetBounds[targetId] == bounds) return
         _targetBounds[targetId] = bounds
-        _boundsVersion.value += 1
+        if (_isTourActive.value) {
+            _boundsVersion.value += 1
+        }
     }
 
     fun getTargetBounds(targetId: String): Rect? {

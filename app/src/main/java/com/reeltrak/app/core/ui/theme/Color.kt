@@ -5,53 +5,71 @@ import androidx.compose.ui.graphics.Color
 /**
  * Re:Focus Core Brand Color Primitives.
  *
- * Brand Philosophy: "Intentional Digital Discipline"
- * Primary Accent: Signature Muted Lime (#B8D94E)
- * Foundations: Warm Ivory Neutrals (Light) & Deep Charcoal / Near-Black (Dark)
+ * Brand Palette (Spotify-inspired Direction):
+ * - Primary Green: #1DB954
+ * - Deep Black: #121212
+ * - Pure White: #FFFFFF
+ * - Secondary Grey: #B3B3B3
+ * - Dark Surface: #181818
+ * - Elevated Dark Surface: #242424
+ *
+ * Light Theme: Clean neutral off-white foundations with near-black typography and brand green accents.
+ * Dark Theme: Deep black #121212 foundations with tiered dark surfaces, white typography, and purposeful green highlights.
  */
 
-// --- Signature Brand Accent (Lime) ---
-val ReFocusLimePrimary = Color(0xFFB8D94E)          // Signature Muted Lime
-val ReFocusLimePressed = Color(0xFFA2C23B)          // Tactile Pressed Lime
-val ReFocusLimeHover = Color(0xFF9FBD39)            // Darker Hover Lime
-val ReFocusLimeSoftLight = Color(0xFFEEF3D8)        // Soft Lime Container (Light)
-val ReFocusLimeSoftDark = Color(0xFF283116)         // Soft Lime Container (Dark)
-val ReFocusLimeDark = Color(0xFF607615)             // Deep Lime for light-mode text & contrast
-val ReFocusLimeHighlight = Color(0xFFC2E057)        // Luminous Lime for dark-mode text & edges
-val ReFocusLimeGradientStart = Color(0xFFC2E057)    // Gradient top light
-val ReFocusLimeGradientEnd = Color(0xFFB0D244)      // Gradient bottom shade
+// --- Signature Brand Accent (Green #1DB954) ---
+val ReFocusGreenPrimary = Color(0xFF1DB954)          // Primary Brand Green #1DB954
+val ReFocusGreenPressed = Color(0xFF1AA34A)          // Tactile Pressed Green
+val ReFocusGreenHover = Color(0xFF1ED760)            // Luminous Hover Green
+val ReFocusGreenSoftLight = Color(0xFFE8F8EE)        // Soft Green Container (Light)
+val ReFocusGreenSoftDark = Color(0xFF0F381E)         // Soft Green Container (Dark)
+val ReFocusGreenDark = Color(0xFF147A38)             // Deep Green for light-mode text & contrast
+val ReFocusGreenHighlight = Color(0xFF1ED760)        // Luminous Green for dark-mode text & edges
+val ReFocusGreenGradientStart = Color(0xFF1ED760)    // Gradient top light
+val ReFocusGreenGradientEnd = Color(0xFF1DB954)      // Gradient bottom shade
 
-// --- Warm Light Neutral Foundations ---
-val ReFocusLightBackground = Color(0xFFF7F6F0)      // Warm Ivory Background
+// Backward-compatible alias mappings for existing code
+val ReFocusLimePrimary = ReFocusGreenPrimary
+val ReFocusLimePressed = ReFocusGreenPressed
+val ReFocusLimeHover = ReFocusGreenHover
+val ReFocusLimeSoftLight = ReFocusGreenSoftLight
+val ReFocusLimeSoftDark = ReFocusGreenSoftDark
+val ReFocusLimeDark = ReFocusGreenDark
+val ReFocusLimeHighlight = ReFocusGreenHighlight
+val ReFocusLimeGradientStart = ReFocusGreenGradientStart
+val ReFocusLimeGradientEnd = ReFocusGreenGradientEnd
+
+// --- Light Theme Material Hierarchy ---
+val ReFocusLightBackground = Color(0xFFF8F9FA)      // Clean neutral off-white background
 val ReFocusLightSurface = Color(0xFFFFFFFF)         // Pure Surface
-val ReFocusLightSurfaceElevated = Color(0xFFFCFBF7) // Elevated Surface
+val ReFocusLightSurfaceElevated = Color(0xFFF1F3F5) // Elevated Surface
 val ReFocusLightSurfaceFloating = Color(0xFFFFFFFF) // Floating Surface
-val ReFocusLightSurfaceSoft = Color(0xFFEFEEE7)     // Soft Surface / Chip Background
-val ReFocusLightSurfaceStrong = Color(0xFFE6E4DA)   // Strong Contrast Surface
-val ReFocusLightSurfaceRecessed = Color(0xFFECEAE2) // Recessed Sunken Surface
-val ReFocusLightBorder = Color(0xFFE1DFD6)          // Primary Border / Divider
-val ReFocusLightBorderSubtle = Color(0xFFECEAE2)    // Subtle Hairline
+val ReFocusLightSurfaceSoft = Color(0xFFE9ECEF)     // Soft Surface / Chip Background
+val ReFocusLightSurfaceStrong = Color(0xFFDEE2E6)   // Strong Contrast Surface
+val ReFocusLightSurfaceRecessed = Color(0xFFF1F3F5) // Recessed Sunken Surface
+val ReFocusLightBorder = Color(0xFFE5E7EB)          // Primary Border / Divider
+val ReFocusLightBorderSubtle = Color(0xFFF0F2F5)    // Subtle Hairline
 
-val ReFocusLightTextPrimary = Color(0xFF151619)     // Rich Deep Charcoal
-val ReFocusLightTextSecondary = Color(0xFF666A6A)   // Medium Slate Charcoal
-val ReFocusLightTextMuted = Color(0xFF929590)       // Muted Caption Neutral
-val ReFocusLightTextDisabled = Color(0xFFB5B7B2)    // Disabled Text
+val ReFocusLightTextPrimary = Color(0xFF121212)     // Near-Black Typography #121212
+val ReFocusLightTextSecondary = Color(0xFF5E5E5E)   // Medium Slate Grey
+val ReFocusLightTextMuted = Color(0xFF8C8C8C)       // Muted Caption Neutral
+val ReFocusLightTextDisabled = Color(0xFFBBBBBB)    // Disabled Text
 
-// --- Genuine Dark Material Hierarchy ---
-val ReFocusDarkBackground = Color(0xFF090A0C)       // Deep Near-Black Background
-val ReFocusDarkSurface = Color(0xFF111316)          // Level 1: Primary Surface
-val ReFocusDarkSurfaceElevated = Color(0xFF181B1F)  // Level 2: Elevated Surface
-val ReFocusDarkSurfaceFloating = Color(0xFF1F2328)  // Level 3: Floating Surface
-val ReFocusDarkSurfaceStrong = Color(0xFF252A30)    // Level 4: Strong Surface
-val ReFocusDarkSurfaceSoft = Color(0xFF15181D)      // Soft Neutral Surface
-val ReFocusDarkSurfaceRecessed = Color(0xFF0D0F11)  // Recessed Sunken Surface
-val ReFocusDarkBorder = Color(0xFF2B3037)           // Primary Border
-val ReFocusDarkBorderSubtle = Color(0xFF1F2329)     // Subtle Hairline
+// --- Dark Theme Material Hierarchy (Spotify-inspired) ---
+val ReFocusDarkBackground = Color(0xFF121212)       // Deep Black Background #121212
+val ReFocusDarkSurface = Color(0xFF181818)          // Level 1: Dark Surface #181818
+val ReFocusDarkSurfaceElevated = Color(0xFF242424)  // Level 2: Elevated Surface #242424
+val ReFocusDarkSurfaceFloating = Color(0xFF2A2A2A)  // Level 3: Floating Dock/Modal Surface
+val ReFocusDarkSurfaceStrong = Color(0xFF333333)    // Level 4: Strong Surface
+val ReFocusDarkSurfaceSoft = Color(0xFF1E1E1E)      // Soft Neutral Surface / Chip
+val ReFocusDarkSurfaceRecessed = Color(0xFF0D0D0D)  // Recessed Sunken Surface
+val ReFocusDarkBorder = Color(0xFF2E2E2E)           // Primary Border
+val ReFocusDarkBorderSubtle = Color(0xFF222222)     // Subtle Hairline
 
-val ReFocusDarkTextPrimary = Color(0xFFF5F4EE)      // Warm Ivory-White
-val ReFocusDarkTextSecondary = Color(0xFFA8AAA9)    // Neutral Silver
-val ReFocusDarkTextMuted = Color(0xFF73777A)        // Muted Slate Neutral
-val ReFocusDarkTextDisabled = Color(0xFF4A4E53)     // Disabled Text
+val ReFocusDarkTextPrimary = Color(0xFFFFFFFF)      // Pure White #FFFFFF
+val ReFocusDarkTextSecondary = Color(0xFFB3B3B3)    // Secondary Grey #B3B3B3
+val ReFocusDarkTextMuted = Color(0xFF727272)        // Muted Slate Neutral
+val ReFocusDarkTextDisabled = Color(0xFF4D4D4D)     // Disabled Text
 
 // --- Semantic Warning (Restrained Warm Ember / Terracotta) ---
 // Communicates "attention / limit reached" — NOT an emergency error!

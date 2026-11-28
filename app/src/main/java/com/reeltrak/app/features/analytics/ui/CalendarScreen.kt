@@ -51,6 +51,7 @@ import com.reeltrak.app.features.settings.viewmodel.SettingsViewModel
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CalendarScreen(
+    isActive: Boolean = true,
     viewModel: DashboardViewModel = hiltViewModel(),
     settingsViewModel: SettingsViewModel = hiltViewModel()
 ) {
@@ -84,15 +85,11 @@ fun CalendarScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = ReFocusTheme.Dimens.TopBarContentTopOffset, bottom = ReFocusTheme.Dimens.ScreenBottomContentPadding),
             verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
-            if (!hasHistory) {
-            item {
-                EmptyStateIllustration()
-            }
-        } else {
             // 1. EDITORIAL STREAK & DISCIPLINE HERO (Directly on canvas)
             item {
                 StreakEditorialHeader(
                     stats = streakStats,
+                    isActive = isActive,
                     onOpenDisciplineHub = { showDisciplineHub = true }
                 )
             }
@@ -105,16 +102,21 @@ fun CalendarScreen(
                 )
             }
 
-            // 4. STATS GRID
-            item {
-                StreakStatsGrid(streakStats)
+            if (!hasHistory) {
+                item {
+                    EmptyStateIllustration()
+                }
+            } else {
+                // 4. STATS GRID
+                item {
+                    StreakStatsGrid(streakStats)
+                }
+                
+                // 5. SUCCESS TIMELINE (Last 14 Days)
+                item {
+                    SuccessTimeline(habitTrackerData.takeLast(14))
+                }
             }
-            
-            // 5. SUCCESS TIMELINE (Last 14 Days)
-            item {
-                SuccessTimeline(habitTrackerData.takeLast(14))
-            }
-        }
         }
 
         ReFocusTopBar(
@@ -139,25 +141,36 @@ fun CalendarScreen(
 
 @Composable
 private fun EmptyStateIllustration() {
-    Card(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.Transparent)
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = ReFocusColors.surface,
+        border = BorderStroke(1.dp, ReFocusColors.border)
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.fillMaxWidth().padding(20.dp)
+        ) {
             Icon(
                 Icons.Default.History, 
                 contentDescription = null, 
-                modifier = Modifier.size(80.dp),
-                tint = ReFocusColors.accent.copy(alpha = 0.4f)
+                modifier = Modifier.size(36.dp),
+                tint = ReFocusColors.accent
             )
-            Spacer(modifier = Modifier.height(16.dp))
-            Text("Start your first streak today", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(10.dp))
             Text(
-                "Complete a day within your limit to see your progress here.", 
+                "Your streak starts today", 
+                style = MaterialTheme.typography.titleMedium, 
+                fontWeight = FontWeight.SemiBold,
+                color = ReFocusColors.textPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                "Stay within your daily limit today. Your streak and history will log here at midnight.", 
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = ReFocusColors.textSecondary,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp)
+                modifier = Modifier.padding(horizontal = 16.dp)
             )
         }
     }
@@ -166,18 +179,10 @@ private fun EmptyStateIllustration() {
 @Composable
 private fun StreakEditorialHeader(
     stats: DashboardViewModel.StreakStats,
+    isActive: Boolean,
     onOpenDisciplineHub: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "fire")
-    val scale = infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.15f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1000),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "scale"
-    )
+    val scaleValue = 1f
 
     Column(
         modifier = Modifier
@@ -193,21 +198,43 @@ private fun StreakEditorialHeader(
         ) {
             Column {
                 Text(
-                    text = "CURRENT FOCUS STREAK",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp,
-                    color = ReFocusColors.accent
+                    text = "Current focus streak",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ReFocusColors.accentText
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
-                        text = "${stats.currentStreak}",
-                        fontSize = 54.sp,
-                        lineHeight = 56.sp,
-                        fontWeight = FontWeight.Black,
-                        color = ReFocusColors.textPrimary
-                    )
+                    AnimatedContent(
+                        targetState = stats.currentStreak,
+                        transitionSpec = {
+                            (slideInVertically(
+                                initialOffsetY = { fullHeight -> (fullHeight * 0.35f).toInt() },
+                                animationSpec = tween(durationMillis = 220)
+                            ) + fadeIn(
+                                animationSpec = tween(durationMillis = 220)
+                            )).togetherWith(
+                                slideOutVertically(
+                                    targetOffsetY = { fullHeight -> (-fullHeight * 0.35f).toInt() },
+                                    animationSpec = tween(durationMillis = 220)
+                                ) + fadeOut(
+                                    animationSpec = tween(durationMillis = 120)
+                                )
+                            )
+                        },
+                        label = "calendarStreakAnim"
+                    ) { count ->
+                        Text(
+                            text = "$count",
+                            style = MaterialTheme.typography.displaySmall.copy(
+                                fontSize = 52.sp,
+                                lineHeight = 56.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = ReFocusColors.textPrimary
+                        )
+                    }
                     Text(
                         text = if (stats.currentStreak == 1) " day" else " days",
                         style = MaterialTheme.typography.titleLarge,
@@ -228,12 +255,6 @@ private fun StreakEditorialHeader(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(64.dp)
-                    .graphicsLayer {
-                        if (isStreakActive) {
-                            scaleX = scale.value
-                            scaleY = scale.value
-                        }
-                    }
                     .background(color = flameGlowBg, shape = CircleShape)
             ) {
                 Icon(
@@ -394,7 +415,7 @@ private fun SuccessTimeline(recentData: List<DashboardViewModel.DailyBlocks>) {
                         .clip(RoundedCornerShape(4.dp))
                         .background(
                             if (day.isDriftedDay) ReFocusColors.error
-                            else if (day.isUnrestrictedDay) ReFocusColors.warning
+                            else if (day.isUnrestrictedDay) Color.Transparent
                             else if (day.totalReelsScrolled > 0 || day.dailyGoal > 0) ReFocusColors.accent
                             else ReFocusColors.chartTrack
                         )
@@ -444,12 +465,13 @@ private fun BadgeCollectionSection(stats: DashboardViewModel.StreakStats) {
                             val unlockTime = unlockTimes[index]
                             val isUnlocked = unlockTime > 0L
                             val badgeName = when (milestone) {
+                                0 -> "Seedling"
                                 7 -> "Focused"
                                 30 -> "Consistent"
                                 50 -> "Disciplined"
                                 100 -> "Master"
                                 365 -> "Legend"
-                                else -> ""
+                                else -> "Seedling"
                             }
 
                             Card(
@@ -546,6 +568,7 @@ private fun DisciplineHubBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
@@ -554,7 +577,7 @@ private fun DisciplineHubBottomSheet(
             Text(
                 text = "Discipline Hub",
                 style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Black,
+                fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
             )
 
@@ -566,16 +589,16 @@ private fun DisciplineHubBottomSheet(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "YOUR STANDINGS",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = ReFocusColors.accent
+                        text = "Your standings",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ReFocusColors.accentText
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = stats.disciplineLevel,
                         style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Black
+                        fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(
@@ -603,9 +626,9 @@ private fun DisciplineHubBottomSheet(
                     val nextMilestone = getNextMilestone(stats.longestStreak)
                     val daysRemaining = nextMilestone - stats.longestStreak
                     val motivationText = if (daysRemaining > 0) {
-                        "You're only $daysRemaining days away from becoming ${getLevelName(nextMilestone)}. Keep going!"
+                        "$daysRemaining days to the next milestone (${getLevelName(nextMilestone)}). One day at a time."
                     } else {
-                        "You've reached the highest Discipline Level! Keep protecting your streak."
+                        "Top milestone reached. Nice work maintaining consistency."
                     }
                     Text(
                         text = motivationText,
@@ -706,7 +729,7 @@ private fun DisciplineHubBottomSheet(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Small daily victories build long-term discipline. Every streak you protect makes it easier to stay in control tomorrow.",
+                        text = "Staying mindful today makes it easier to stay balanced tomorrow. No stress, just steady consistency.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

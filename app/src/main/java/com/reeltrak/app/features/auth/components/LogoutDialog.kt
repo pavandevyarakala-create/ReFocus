@@ -6,8 +6,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.HourglassTop
-import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -67,7 +67,7 @@ fun LogoutDialog(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (countdown == 0) Icons.Default.Logout else Icons.Default.HourglassTop,
+                        imageVector = if (countdown == 0) Icons.AutoMirrored.Filled.Logout else Icons.Default.HourglassTop,
                         contentDescription = null,
                         modifier = Modifier.size(26.dp),
                         tint = if (countdown == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary

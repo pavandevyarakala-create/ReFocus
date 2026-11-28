@@ -59,7 +59,7 @@ class DeepAuthorizationHardeningTest {
 
     companion object {
         const val TEST_UID = "firebase_user_alpha_123"
-        const val TEST_DIGEST = AppIntegrityManager.DEV_TEST_INTEGRITY_DIGEST
+        const val TEST_DIGEST = AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST
         const val BASE_TIME_MS = 1756720800000L
 
         /**
@@ -130,7 +130,7 @@ class DeepAuthorizationHardeningTest {
 
     private class FakeIntegrityManager(
         var isValid: Boolean = true,
-        var digest: String = AppIntegrityManager.DEV_TEST_INTEGRITY_DIGEST,
+        var digest: String = AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST,
         var testTamperDetails: String? = null
     ) : AppIntegrityManager(null) {
         override fun isAppIntegrityValid(): Boolean = isValid
@@ -717,5 +717,102 @@ class DeepAuthorizationHardeningTest {
             AccessState.ACTIVE, resolvedState)
         assertTrue("App must be unlocked", subManager.isAppUnlocked.first { it })
         assertFalse("App must not be confirmed locked", subManager.isConfirmedLocked.first { !it })
+    }
+
+    @Test
+    fun testAuthorizationToken_CanonicalPlayDigestAndDeviceVerification() {
+        val issuedAt = BASE_TIME_MS
+        val expiresAt = BASE_TIME_MS + TimeUnit.HOURS.toMillis(24)
+
+        fun createManagerForDigest(digest: String, isValid: Boolean = true): AppAuthorizationManager {
+            val integrity = FakeIntegrityManager(isValid = isValid, digest = digest)
+            return createAuthManager(integrityManager = integrity)
+        }
+
+        // Canonical server-issued lease (always signed with Google Play App Signing digest)
+        val canonicalPlayLease = generateTestServerSignedLease(
+            integrityDigest = AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST,
+            issuedAtMs = issuedAt,
+            expiresAtMs = expiresAt
+        )
+
+        // 1. Play-signed installation accepts valid canonical lease
+        val playDeviceManager = createManagerForDigest(AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST)
+        assertTrue(
+            "Play-signed device must accept canonical Play App Signing lease",
+            playDeviceManager.verifyToken(canonicalPlayLease)
+        )
+
+        // 2. Upload-signed installation accepts valid canonical lease
+        val uploadDeviceManager = createManagerForDigest(AppIntegrityManager.EXPECTED_RELEASE_INTEGRITY_DIGEST)
+        assertTrue(
+            "Upload-signed device must accept canonical Play App Signing lease",
+            uploadDeviceManager.verifyToken(canonicalPlayLease)
+        )
+
+        // 3. Unknown installed signing certificate is rejected even with canonical lease
+        val unknownCertDigest = "com.reeltrak.app:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        val unknownDeviceManager = createManagerForDigest(unknownCertDigest, isValid = false)
+        assertFalse(
+            "Unknown installed signing certificate must be rejected",
+            unknownDeviceManager.verifyToken(canonicalPlayLease)
+        )
+
+        // 4. Lease with unexpected digest (e.g. non-Play digest) is rejected in release mode
+        val nonCanonicalLease = generateTestServerSignedLease(
+            integrityDigest = AppIntegrityManager.EXPECTED_RELEASE_INTEGRITY_DIGEST,
+            issuedAtMs = issuedAt,
+            expiresAtMs = expiresAt
+        )
+        assertFalse(
+            "Lease with non-Play digest must be rejected",
+            playDeviceManager.verifyToken(nonCanonicalLease)
+        )
+
+        val tamperedDigestLease = generateTestServerSignedLease(
+            integrityDigest = "com.reeltrak.app:0000000000000000000000000000000000000000000000000000000000000000",
+            issuedAtMs = issuedAt,
+            expiresAtMs = expiresAt
+        )
+        assertFalse(
+            "Lease with tampered digest must be rejected",
+            playDeviceManager.verifyToken(tamperedDigestLease)
+        )
+
+        // 5. Invalid ECDSA signature is rejected
+        val badSignatureToken = canonicalPlayLease.copy(
+            signature = Base64.getEncoder().encodeToString("bad_signature_bytes".toByteArray())
+        )
+        assertFalse(
+            "Invalid ECDSA signature must be rejected",
+            playDeviceManager.verifyToken(badSignatureToken)
+        )
+
+        // 6. Expired lease is rejected
+        val expiredLease = generateTestServerSignedLease(
+            integrityDigest = AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST,
+            issuedAtMs = issuedAt - TimeUnit.DAYS.toMillis(2),
+            expiresAtMs = issuedAt - TimeUnit.HOURS.toMillis(1),
+            leaseValidUntilMs = issuedAt - TimeUnit.HOURS.toMillis(1)
+        )
+        assertFalse(
+            "Expired lease must be rejected",
+            playDeviceManager.verifyToken(expiredLease)
+        )
+
+        // 7. UID mismatch is rejected
+        val mismatchedUidManager = AppAuthorizationManager(
+            FakeSubscriptionRepository(),
+            FakeTimeAuthority(currentTime = issuedAt + 1000),
+            FakeIntegrityManager(isValid = true, digest = AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST),
+            context = null
+        ).apply {
+            currentUidProvider = { "different_user_uid" }
+            serverPublicKeyOverride = testPublicKey
+        }
+        assertFalse(
+            "UID mismatch must be rejected",
+            mismatchedUidManager.verifyToken(canonicalPlayLease)
+        )
     }
 }

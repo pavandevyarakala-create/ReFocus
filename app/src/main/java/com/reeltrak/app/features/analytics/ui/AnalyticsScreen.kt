@@ -1,13 +1,16 @@
 package com.reeltrak.app.features.analytics.ui
 
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -15,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.reeltrak.app.core.ui.components.ReFocusTopBar
@@ -80,6 +84,25 @@ fun AnalyticsScreen(
             }
         }
 
+        if (totalLifetimeReels == 0L) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = ReFocusColors.surface,
+                    border = BorderStroke(1.dp, ReFocusColors.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Your daily scrolling patterns and trends will appear here as you browse short-form videos.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ReFocusColors.textSecondary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        }
+
         // Redesigned Weekly Graph
         item {
             WeeklyActivityGraph(
@@ -136,7 +159,7 @@ fun AnalyticsScreen(
                         title = "Weekly Trend",
                         value = streakStats.weeklyTrend,
                         modifier = Modifier.weight(1f),
-                        icon = Icons.Default.TrendingUp,
+                        icon = Icons.AutoMirrored.Filled.TrendingUp,
                         iconTint = ReFocusColors.accent
                     )
                 }
@@ -201,15 +224,35 @@ fun SummaryCard(title: String, value: String, modifier: Modifier = Modifier) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.labelMedium,
-                color = ReFocusColors.accent,
+                color = ReFocusColors.accentText,
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Black
-            )
+            AnimatedContent(
+                targetState = value,
+                transitionSpec = {
+                    (slideInVertically(
+                        initialOffsetY = { fullHeight -> (fullHeight * 0.35f).toInt() },
+                        animationSpec = tween(durationMillis = 220)
+                    ) + fadeIn(
+                        animationSpec = tween(durationMillis = 220)
+                    )).togetherWith(
+                        slideOutVertically(
+                            targetOffsetY = { fullHeight -> (-fullHeight * 0.35f).toInt() },
+                            animationSpec = tween(durationMillis = 220)
+                        ) + fadeOut(
+                            animationSpec = tween(durationMillis = 120)
+                        )
+                    )
+                },
+                label = "summaryValueAnim"
+            ) { animatedValue ->
+                Text(
+                    text = animatedValue,
+                    style = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }
@@ -238,7 +281,7 @@ fun InsightCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
@@ -252,11 +295,31 @@ fun InsightCard(
                 }
             }
             Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
+            AnimatedContent(
+                targetState = value,
+                transitionSpec = {
+                    (slideInVertically(
+                        initialOffsetY = { fullHeight -> (fullHeight * 0.35f).toInt() },
+                        animationSpec = tween(durationMillis = 220)
+                    ) + fadeIn(
+                        animationSpec = tween(durationMillis = 220)
+                    )).togetherWith(
+                        slideOutVertically(
+                            targetOffsetY = { fullHeight -> (-fullHeight * 0.35f).toInt() },
+                            animationSpec = tween(durationMillis = 220)
+                        ) + fadeOut(
+                            animationSpec = tween(durationMillis = 120)
+                        )
+                    )
+                },
+                label = "insightValueAnim"
+            ) { animatedValue ->
+                Text(
+                    text = animatedValue,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }

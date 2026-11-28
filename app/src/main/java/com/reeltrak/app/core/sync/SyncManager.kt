@@ -198,7 +198,7 @@ class SyncManager @Inject constructor(
 
                 val registration = docRef.addSnapshotListener { snapshot, error ->
                     if (error != null) {
-                        Log.w("FirestoreSync", "Backup status snapshot listener error for $uid: ${error.message}")
+                        Log.w("FirestoreSync", "Backup status snapshot listener error: ${error.javaClass.simpleName}")
                         return@addSnapshotListener
                     }
                     if (snapshot != null && snapshot.exists()) {
@@ -223,7 +223,7 @@ class SyncManager @Inject constructor(
                                     preferencesRepository.setLastBackupTime(lastBackupTimeMs)
                                 } catch (_: Exception) {}
                             }
-                            Log.d("FirestoreSync", "Observed cloud backup status for $uid: status=$status, lastTime=$lastBackupTimeMs, nextEligible=$nextEligible, restricted=$isRestricted")
+                            Log.d("FirestoreSync", "Observed cloud backup status: status=$status, lastTime=$lastBackupTimeMs, nextEligible=$nextEligible, restricted=$isRestricted")
                             trySend(
                                 CloudBackupStatus(
                                     status = status,
@@ -390,7 +390,7 @@ class SyncManager @Inject constructor(
                 _isBackupRestricted.value
             }
         } catch (e: Exception) {
-            Log.w("FirestoreSync", "checkServerBackupStatus network check failed: ${e.message}")
+            Log.w("FirestoreSync", "checkServerBackupStatus network check failed: ${e.javaClass.simpleName}")
             _isBackupRestricted.value
         }
     }
@@ -410,7 +410,7 @@ class SyncManager @Inject constructor(
         val statusResult = accountRepository.checkAccountStatus(uid)
         val status = statusResult.getOrDefault(AccountStatus.ACTIVE)
         if (status == AccountStatus.PENDING_DELETION || status == AccountStatus.DELETED || status == AccountStatus.RESTRICTED) {
-            Log.w("FirestoreSync", "Sync operation aborted: Account $uid is in $status status.")
+            Log.w("FirestoreSync", "Sync operation aborted: account is in $status status.")
             return false
         }
         return true
@@ -522,7 +522,7 @@ class SyncManager @Inject constructor(
                 }
             } else {
                 // Genuinely new user with no remote backup -> safe clean initialization
-                Log.i("FirestoreSync", "No remote backup found for user $uid. Initializing as new user.")
+                Log.i("FirestoreSync", "No remote backup found. Initializing as new user.")
                 _firstLaunchRecoveryState.value = FirstLaunchRecoveryState.NoRemoteData
                 Result.success(false)
             }
@@ -621,10 +621,10 @@ class SyncManager @Inject constructor(
                     .await()
                 // Cache only after confirmed write success so failures can retry
                 savedEmailCache[uid] = email
-                Log.d("FirestoreSync", "Saved user email to Firestore for UID=$uid")
+                Log.d("FirestoreSync", "Saved user email to Firestore")
             }
         } catch (e: Exception) {
-            Log.e("FirestoreSync", "Failed to save user email for $uid", e)
+            Log.e("FirestoreSync", "Failed to save user email: ${e.javaClass.simpleName}")
             // Cache is not set on failure, allowing subsequent retry
         }
     }
@@ -678,12 +678,12 @@ class SyncManager @Inject constructor(
                     }
                     val limit = (settingsDoc.getLong("dailyLimit") ?: settingsDoc.getLong("defaultDailyLimit"))?.toInt()
                     if (limit != null && limit > 0) {
-                        Log.d("FirestoreSync", "Found cloud dailyLimit ($limit) in settings/preferences for $uid")
+                        Log.d("FirestoreSync", "Found cloud dailyLimit ($limit) in settings/preferences")
                         return@withContext limit
                     }
                 }
             } catch (e: Exception) {
-                Log.w("FirestoreSync", "Could not read settings/preferences: ${e.message}")
+                Log.w("FirestoreSync", "Could not read settings/preferences: ${e.javaClass.simpleName}")
             }
 
             // 2. Resilient Fallback: Query /users/{uid}/daily_data for latest record with dailyGoal > 0
@@ -700,18 +700,18 @@ class SyncManager @Inject constructor(
                     for (doc in dailyDataDocs.documents) {
                         val goal = doc.getLong("dailyGoal")?.toInt()
                         if (goal != null && goal > 0) {
-                            Log.d("FirestoreSync", "Found fallback cloud dailyGoal ($goal) in daily_data/${doc.id} for $uid")
+                            Log.d("FirestoreSync", "Found fallback cloud dailyGoal ($goal) in daily_data")
                             return@withContext goal
                         }
                     }
                 }
             } catch (e: Exception) {
-                Log.w("FirestoreSync", "Could not query daily_data for fallback daily limit: ${e.message}")
+                Log.w("FirestoreSync", "Could not query daily_data for fallback daily limit: ${e.javaClass.simpleName}")
             }
 
             null
         } catch (e: Exception) {
-            Log.e("FirestoreSync", "Error fetching daily limit from cloud: ${e.message}", e)
+            Log.e("FirestoreSync", "Error fetching daily limit from cloud: ${e.javaClass.simpleName}")
             null
         }
     }
@@ -736,7 +736,7 @@ class SyncManager @Inject constructor(
                 Result.success(null)
             }
         } catch (e: Exception) {
-            Log.e("FirestoreSync", "Failed to restore daily limit from cloud: ${e.message}", e)
+            Log.e("FirestoreSync", "Failed to restore daily limit from cloud: ${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }

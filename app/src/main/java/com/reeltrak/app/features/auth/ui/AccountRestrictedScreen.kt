@@ -80,7 +80,7 @@ fun AccountRestrictedScreen(
 
             // Message
             Text(
-                text = "This account can't currently be used with Re:Focus.",
+                text = "This account can't currently be used with Ticks.",
                 style = MaterialTheme.typography.bodyLarge.copy(
                     fontSize = 16.sp,
                     lineHeight = 22.sp

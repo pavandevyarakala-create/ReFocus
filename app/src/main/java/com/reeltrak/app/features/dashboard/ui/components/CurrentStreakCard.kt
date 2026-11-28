@@ -87,15 +87,12 @@ fun CurrentStreakCard(
                 streakStats.disciplineLevel == "Disciplined" || streakStats.currentStreak >= 50 || streakStats.badge50UnlockTime > 0L -> 50
                 streakStats.disciplineLevel == "Consistent" || streakStats.currentStreak >= 30 || streakStats.badge30UnlockTime > 0L -> 30
                 streakStats.disciplineLevel == "Focused" || streakStats.currentStreak >= 7 || streakStats.badge7UnlockTime > 0L -> 7
-                else -> null
+                else -> 0 // Seedling (Beginner)
             }
 
-            val displayMilestone = earnedMilestone ?: 7
-            val isMilestoneUnlocked = earnedMilestone != null
-
             AchievementBadge(
-                milestone = displayMilestone,
-                isUnlocked = isMilestoneUnlocked,
+                milestone = earnedMilestone,
+                isUnlocked = true,
                 size = 48.dp
             )
         }

@@ -33,7 +33,7 @@ class RestoreReconciler @Inject constructor(
             // Step 1: Reconcile unlatched DataStore preferences (Crash Points 2 & 3)
             val pendingDataStoreSync = localRestoreJournalDao.getPendingDataStoreSyncEntries()
             for (entry in pendingDataStoreSync) {
-                Log.i(TAG, "Reconciling unlatched restore journal for ${entry.idempotencyKey} (DataStore sync pending)")
+                Log.i(TAG, "Reconciling unlatched restore journal (DataStore sync pending)")
                 val limit = entry.restoredDailyLimit
                 if (limit != null && limit > 0) {
                     preferencesRepository.setDefaultDailyLimitForScope(entry.accountScope, limit)
@@ -45,11 +45,11 @@ class RestoreReconciler @Inject constructor(
             // Step 2: Reconcile pending network ACKs (Crash Point 4)
             val pendingAcks = localRestoreJournalDao.getPendingAckEntries()
             for (entry in pendingAcks) {
-                Log.i(TAG, "Re-enqueuing pending restore ACK for ${entry.idempotencyKey}")
+                Log.i(TAG, "Re-enqueuing pending restore ACK")
                 RestoreAckWorker.enqueue(context, entry.idempotencyKey)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Non-fatal: Restore self-healing encountered an exception: ${e.message}", e)
+            Log.e(TAG, "Non-fatal: Restore self-healing encountered ${e.javaClass.simpleName}")
         }
     }
 }

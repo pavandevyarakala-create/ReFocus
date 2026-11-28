@@ -78,6 +78,36 @@ class BoundedAccessibilityTreeTraversalTest {
     }
 
     @Test
+    fun `access failure does not hide a later Instagram or YouTube reel anchor`() {
+        val anchorIds = listOf(
+            "com.instagram.android:id/reels_viewer_root",
+            "com.instagram.android:id/clips_viewer",
+            "com.google.android.youtube:id/reel_recycler",
+            "com.google.android.youtube:id/shorts_viewer",
+            "com.google.android.youtube:id/shorts_player"
+        )
+
+        for (anchorId in anchorIds) {
+            val unavailable = Node(unavailable = true)
+            val anchor = Node(anchorId)
+            val root = Node(children = mutableListOf(unavailable, anchor))
+            var match: Node? = null
+            val result = boundedAccessibilityBreadthFirst(
+                root, 10, { it.children.size }, { node, index -> node.children[index] },
+                { node ->
+                    if (node.unavailable) throw IllegalStateException("simulated stale node")
+                    (node.resourceId?.contains(anchorId.substringAfter(":id/"), ignoreCase = true) == true)
+                        .also { if (it) match = node }
+                },
+                { it === match }, { it.recycleCount++ }
+            )
+
+            assertTrue("Access failure should be retained for $anchorId", result.hadAccessFailure)
+            assertSame("Later valid anchor should still be found for $anchorId", anchor, match)
+        }
+    }
+
+    @Test
     fun `first matching candidate preserves existing breadth first selection and releases remainder`() {
         val first = Node("reel_recycler")
         val second = Node("shorts_viewer")

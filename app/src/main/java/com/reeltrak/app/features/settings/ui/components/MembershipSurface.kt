@@ -38,7 +38,7 @@ import com.reeltrak.app.domain.models.SubscriptionInfo
 import com.reeltrak.app.domain.models.SubscriptionStatus
 
 /**
- * Dedicated Re:Focus Membership Surface for Settings.
+ * Dedicated Ticks Membership Surface for Settings.
  *
  * Provides clear visual separation and distinct treatment for:
  * 1. FREE / TRIAL users: Clear tier status, remaining trial countdown, and tactile upgrade CTA.
@@ -58,6 +58,14 @@ fun MembershipSurface(
     val isPro = accessState == AccessState.ACTIVE
     val isTrial = accessState == AccessState.TRIAL
     val isLocked = accessState == AccessState.LOCKED || accessState == AccessState.FINAL_SYNC_GRACE
+    val isActuallyExpired = isLocked && (
+        subscriptionInfo.status == SubscriptionStatus.EXPIRED ||
+            subscriptionInfo.status == SubscriptionStatus.HALTED ||
+            subscriptionInfo.status == SubscriptionStatus.CANCELLED ||
+            subscriptionInfo.status == SubscriptionStatus.PAST_DUE ||
+            subscriptionInfo.trialEnd != null ||
+            subscriptionInfo.currentPeriodEnd != null
+        )
 
     val formattedEndDate = remember(subscriptionInfo.currentPeriodEnd, subscriptionInfo.trialEnd) {
         formatEpochDate(subscriptionInfo.currentPeriodEnd) ?: formatEpochDate(subscriptionInfo.trialEnd)
@@ -140,7 +148,7 @@ fun MembershipSurface(
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "RE:FOCUS PRO",
+                            text = "Ticks Premium",
                             style = ReFocusTheme.Typography.SectionTitle.copy(
                                 color = colors.textPrimary,
                                 fontSize = 12.sp,
@@ -213,8 +221,16 @@ fun MembershipSurface(
                             )
                         }
 
+                        val priceText = when {
+                            subscriptionInfo.effectiveRenewalAmountPaise > 0L -> {
+                                val amt = subscriptionInfo.effectiveRenewalAmountPaise / 100
+                                if (subscriptionInfo.plan == com.reeltrak.app.domain.models.SubscriptionPlan.YEARLY) "₹$amt / yr" else "₹$amt / mo"
+                            }
+                            subscriptionInfo.plan == com.reeltrak.app.domain.models.SubscriptionPlan.YEARLY -> "₹349 / yr"
+                            else -> "₹39 / mo"
+                        }
                         Text(
-                            text = "₹79 / mo",
+                            text = priceText,
                             style = ReFocusTheme.Typography.SectionTitle.copy(
                                 color = colors.textPrimary,
                                 fontSize = 13.sp,
@@ -240,7 +256,10 @@ fun MembershipSurface(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Box(
                             modifier = Modifier
                                 .size(8.dp)
@@ -250,16 +269,16 @@ fun MembershipSurface(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = when {
-                                isTrial -> "7-DAY TRIAL"
-                                isLocked -> "ACCESS LOCKED"
-                                else -> "FREE TIER"
+                                isTrial -> "7-Day Trial"
+                                isActuallyExpired -> "Access Expired"
+                                else -> "Free Plan"
                             },
                             style = ReFocusTheme.Typography.SectionTitle.copy(
                                 color = colors.textPrimary,
-                                fontSize = 12.sp,
-                                letterSpacing = 1.2.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold
-                            )
+                            ),
+                            maxLines = 1
                         )
                     }
 
@@ -269,25 +288,25 @@ fun MembershipSurface(
                             .clip(RoundedCornerShape(999.dp))
                             .background(
                                 if (isTrial) colors.accentSoft
-                                else if (isLocked) colors.error.copy(alpha = 0.12f)
+                                else if (isActuallyExpired) colors.errorSoft
                                 else colors.surfaceSoft
                             )
                             .padding(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text(
                             text = when {
-                                isTrial -> "TRIAL ACTIVE"
-                                isLocked -> "EXPIRED"
-                                else -> "BASIC"
+                                isTrial -> "Trial Active"
+                                isActuallyExpired -> "Expired"
+                                else -> "Basic"
                             },
                             style = ReFocusTheme.Typography.SectionTitle.copy(
                                 color = when {
-                                    isTrial -> if (colors.isDark) colors.accent else colors.accentDark
-                                    isLocked -> colors.error
+                                    isTrial -> colors.accentText
+                                    isActuallyExpired -> colors.errorText
                                     else -> colors.textSecondary
                                 },
-                                fontSize = 10.sp,
-                                letterSpacing = 1.sp
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         )
                     }
@@ -297,14 +316,14 @@ fun MembershipSurface(
 
                 Text(
                     text = when {
-                        isTrial -> "$remainingText in your trial. Lock in continuous feed interruption and strict daily limits."
-                        isLocked -> "Trial has ended. Reel tracking and strict limits are locked. Activate Pro to resume protection."
-                        else -> "Unlock automatic reel detection, midnight limit locking, and cloud sync across devices."
+                        isTrial -> "$remainingText in your trial. Lock in daily limits, Strict Mode, and analytics."
+                        isActuallyExpired -> "Your previous trial or plan has ended. Activate Ticks Premium to unlock daily limits, Strict Mode, and analytics."
+                        else -> "Core reel counter is active. Unlock daily limits, Strict Mode, analytics, and streaks with Premium."
                     },
                     style = ReFocusTheme.Typography.Body.copy(
                         color = colors.textSecondary,
-                        fontSize = 12.5.sp,
-                        lineHeight = 17.sp
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp
                     )
                 )
 
@@ -316,7 +335,7 @@ fun MembershipSurface(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .shadow(
                             elevation = 3.dp,
                             shape = pillBtnShape,
@@ -334,21 +353,21 @@ fun MembershipSurface(
                             interactionSource = interactionSource,
                             indication = null,
                             onClick = onManageOrUpgradeClick
-                        ),
+                        )
+                        .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val ctaContentColor = if (colors.isDark) colors.textInverse else colors.textPrimary
+                    val ctaContentColor = colors.onAccent
                     Row(
                         modifier = Modifier.padding(horizontal = 18.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = if (isTrial) "LOCK IN PRO • ₹79 / MO" else "UNLOCK RE:FOCUS PRO • ₹79 / MO",
+                            text = if (isTrial) "Lock in Premium • ₹2 today" else "Unlock Premium • ₹2 today",
                             style = ReFocusTheme.Typography.SectionTitle.copy(
                                 color = ctaContentColor, // crisp dark on lime in both modes
-                                fontSize = 11.5.sp,
-                                letterSpacing = 1.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         )
@@ -357,7 +376,7 @@ fun MembershipSurface(
                             imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
                             contentDescription = null,
                             tint = ctaContentColor,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }

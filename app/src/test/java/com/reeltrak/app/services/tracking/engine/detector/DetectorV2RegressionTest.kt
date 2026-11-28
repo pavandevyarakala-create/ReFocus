@@ -3,6 +3,7 @@ package com.reeltrak.app.services.tracking.engine.detector
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import com.reeltrak.app.services.tracking.engine.model.InternalOverlayKind
+import com.reeltrak.app.services.tracking.engine.model.SnapshotClassification
 import org.junit.Test
 import java.io.File
 
@@ -107,10 +108,82 @@ class DetectorV2RegressionTest {
     }
 
     @Test
+    fun `access failure prevents populated missing-anchor trees from confirming exit on both platforms`() {
+        assertEquals(
+            SnapshotClassification.INCONCLUSIVE,
+            classifyInstagramMissingContainer(8, false, true, false)
+        )
+        assertEquals(
+            SnapshotClassification.INCONCLUSIVE,
+            classifyYouTubeMissingContainer(8, false, true, false)
+        )
+    }
+
+    @Test
+    fun `explicit non-Reel surface still confirms exit despite access failure`() {
+        assertEquals(
+            SnapshotClassification.DISCARDED,
+            classifyInstagramMissingContainer(8, false, true, true)
+        )
+        assertEquals(
+            SnapshotClassification.DISCARDED,
+            classifyYouTubeMissingContainer(8, false, true, true)
+        )
+    }
+
+    @Test
+    fun `clean populated missing-anchor trees retain confirmed-exit behavior`() {
+        assertEquals(
+            SnapshotClassification.DISCARDED,
+            classifyInstagramMissingContainer(8, false, false, false)
+        )
+        assertEquals(
+            SnapshotClassification.DISCARDED,
+            classifyYouTubeMissingContainer(8, false, false, false)
+        )
+    }
+
+    @Test
+    fun `truncated missing-anchor reads remain inconclusive unless explicit exit evidence exists`() {
+        assertEquals(
+            SnapshotClassification.INCONCLUSIVE,
+            classifyInstagramMissingContainer(100, false, false, false, wasTruncated = true)
+        )
+        assertEquals(
+            SnapshotClassification.INCONCLUSIVE,
+            classifyYouTubeMissingContainer(200, false, false, false, wasTruncated = true)
+        )
+        assertEquals(
+            SnapshotClassification.DISCARDED,
+            classifyInstagramMissingContainer(100, false, false, true, wasTruncated = true)
+        )
+        assertEquals(
+            SnapshotClassification.DISCARDED,
+            classifyYouTubeMissingContainer(200, false, false, true, wasTruncated = true)
+        )
+    }
+
+    @Test
     fun testInstagramDetectorV2_CommentsSheetsAreSeparatedFromGenericSheets() {
         assertEquals(
             InternalOverlayKind.REEL_COMMENTS,
             classifyInstagramOverlay("comment_thread", "")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_COMMENTS,
+            classifyInstagramOverlay("comments_list", "")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyInstagramOverlay("clips_audio_page", "")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyInstagramOverlay("audio_pivot", "")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyInstagramOverlay("music_pivot", "")
         )
         assertEquals(
             InternalOverlayKind.REEL_COMMENTS,
@@ -122,6 +195,31 @@ class DetectorV2RegressionTest {
         )
         assertEquals(InternalOverlayKind.GENERIC, classifyInstagramOverlay("", "android.app.Dialog"))
         assertEquals(InternalOverlayKind.NONE, classifyInstagramOverlay("reels_viewer_root", ""))
+        assertEquals(InternalOverlayKind.REEL_ENGAGEMENT, classifyInstagramOverlay("likers_list", ""))
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyInstagramOverlay("bottom_sheet_container", "", hasLikesSurfaceDescendant = true)
+        )
+        assertEquals(
+            InternalOverlayKind.GENERIC,
+            classifyInstagramOverlay("bottom_sheet_container", "", hasLikesSurfaceDescendant = false)
+        )
+    }
+
+    @Test
+    fun `invisible Instagram overlay identifiers are ignored`() {
+        assertEquals(
+            InternalOverlayKind.NONE,
+            classifyInstagramOverlay("comment_thread", "", isVisibleToUser = false)
+        )
+        assertEquals(
+            InternalOverlayKind.NONE,
+            classifyInstagramOverlay("bottom_sheet_container", "", hasCommentThreadDescendant = true, isVisibleToUser = false)
+        )
+        assertEquals(
+            InternalOverlayKind.NONE,
+            classifyInstagramOverlay("likers_list", "", isVisibleToUser = false)
+        )
     }
 
     @Test
@@ -129,6 +227,26 @@ class DetectorV2RegressionTest {
         assertEquals(
             InternalOverlayKind.REEL_ENGAGEMENT,
             classifyYouTubeOverlay("engagement_panel")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_COMMENTS,
+            classifyYouTubeOverlay("comments_list")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyYouTubeOverlay("sound_page")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyYouTubeOverlay("shorts_audio_pivot")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyYouTubeOverlay("audio_pivot")
+        )
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyYouTubeOverlay("pivot_header")
         )
         assertEquals(
             InternalOverlayKind.REEL_ENGAGEMENT,
@@ -140,5 +258,34 @@ class DetectorV2RegressionTest {
         )
         assertEquals(InternalOverlayKind.GENERIC, classifyYouTubeOverlay("dialog_container"))
         assertEquals(InternalOverlayKind.NONE, classifyYouTubeOverlay("shorts_player"))
+        assertEquals(InternalOverlayKind.REEL_ENGAGEMENT, classifyYouTubeOverlay("likes_list"))
+        assertEquals(
+            InternalOverlayKind.REEL_ENGAGEMENT,
+            classifyYouTubeOverlay("bottom_sheet", hasLikesSurfaceDescendant = true)
+        )
+        assertEquals(
+            InternalOverlayKind.GENERIC,
+            classifyYouTubeOverlay("bottom_sheet", hasLikesSurfaceDescendant = false)
+        )
+    }
+
+    @Test
+    fun `invisible YouTube overlay identifiers are ignored`() {
+        assertEquals(
+            InternalOverlayKind.NONE,
+            classifyYouTubeOverlay("comments_list", isVisibleToUser = false)
+        )
+        assertEquals(
+            InternalOverlayKind.NONE,
+            classifyYouTubeOverlay("engagement_panel", isVisibleToUser = false)
+        )
+        assertEquals(
+            InternalOverlayKind.NONE,
+            classifyYouTubeOverlay("bottom_sheet", hasEngagementPanelDescendant = true, isVisibleToUser = false)
+        )
+        assertEquals(
+            InternalOverlayKind.NONE,
+            classifyYouTubeOverlay("likes_list", isVisibleToUser = false)
+        )
     }
 }

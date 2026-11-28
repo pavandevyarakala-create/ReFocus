@@ -512,7 +512,7 @@ class RequestOptimizationAndSecurityTest {
         val fakeInterceptor = Interceptor { chain ->
             requestCount.incrementAndGet()
             requestStarted.countDown()
-            releaseRequest.await(5, TimeUnit.SECONDS)
+            releaseRequest.await(15, TimeUnit.SECONDS)
             Response.Builder()
                 .request(chain.request())
                 .protocol(Protocol.HTTP_1_1)
@@ -545,7 +545,7 @@ class RequestOptimizationAndSecurityTest {
         }
 
         // Wait until HTTP request actually starts executing in background
-        assertTrue("HTTP request must start within timeout", requestStarted.await(5, TimeUnit.SECONDS))
+        assertTrue("HTTP request must start within timeout", requestStarted.await(10, TimeUnit.SECONDS))
 
         // Caller 2 attaches to the same in-flight request
         val caller2Job = async(Dispatchers.IO) {

@@ -5,8 +5,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -14,6 +16,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -24,10 +30,15 @@ import com.reeltrak.app.domain.models.StrictModeDailyState
 fun StrictModeCard(
     dailyState: StrictModeDailyState,
     isEntitled: Boolean = true,
+    isDailyLimitEnabled: Boolean = true,
     isLoading: Boolean = false,
+    isAutoDailyEnabled: Boolean = false,
+    onToggleAutoDaily: (Boolean) -> Unit = {},
+    onCardClick: () -> Unit = {},
     onTurnOffClick: () -> Unit = {},
     onReactivateClick: () -> Unit = {},
     onLockedCardClick: () -> Unit = {},
+    onDisabledClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val strictCardShape = RoundedCornerShape(16.dp)
@@ -40,13 +51,13 @@ fun StrictModeCard(
                 ambientColor = ReFocusColors.shadowAmbient,
                 spotColor = ReFocusColors.shadowSpot
             )
-            .then(
-                if (!isEntitled || dailyState == StrictModeDailyState.REACTIVATED_LOCKED) {
-                    Modifier.clickable(enabled = !isLoading) { onLockedCardClick() }
+            .clickable(enabled = !isLoading) {
+                if (!isEntitled) {
+                    onLockedCardClick()
                 } else {
-                    Modifier
+                    onCardClick()
                 }
-            ),
+            },
         shape = strictCardShape,
         colors = CardDefaults.cardColors(containerColor = ReFocusColors.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
@@ -89,18 +100,17 @@ fun StrictModeCard(
                                 Icon(
                                     imageVector = Icons.Outlined.Lock,
                                     contentDescription = "Premium feature",
-                                    modifier = Modifier.size(10.dp),
-                                    tint = ReFocusColors.accent
+                                    modifier = Modifier.size(11.dp),
+                                    tint = ReFocusColors.accentText
                                 )
                                 Spacer(modifier = Modifier.width(3.dp))
                                 Text(
-                                    text = "PREMIUM",
+                                    text = "Premium",
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.5.sp
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     ),
-                                    color = ReFocusColors.accent
+                                    color = ReFocusColors.accentText
                                 )
                             }
                         }
@@ -116,16 +126,15 @@ fun StrictModeCard(
                                 Icon(
                                     imageVector = Icons.Outlined.Lock,
                                     contentDescription = "Locked for today",
-                                    modifier = Modifier.size(10.dp),
+                                    modifier = Modifier.size(11.dp),
                                     tint = ReFocusColors.textSecondary
                                 )
                                 Spacer(modifier = Modifier.width(3.dp))
                                 Text(
-                                    text = "LOCKED",
+                                    text = "Locked",
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.5.sp
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     ),
                                     color = ReFocusColors.textSecondary
                                 )
@@ -179,46 +188,106 @@ fun StrictModeCard(
                     )
                 }
             } else {
-                when (dailyState) {
-                    StrictModeDailyState.ACTIVE_INTERACTIVE -> {
-                        Switch(
-                            checked = true,
-                            onCheckedChange = { onTurnOffClick() },
-                            enabled = !isLoading,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = ReFocusColors.textInverse,
-                                checkedTrackColor = ReFocusColors.accent,
-                                checkedBorderColor = ReFocusColors.accent
-                            )
-                        )
-                    }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularCheckbox(
+                        checked = isAutoDailyEnabled,
+                        onCheckedChange = onToggleAutoDaily,
+                        enabled = !isLoading
+                    )
 
-                    StrictModeDailyState.DISABLED_TODAY -> {
-                        Switch(
-                            checked = false,
-                            onCheckedChange = { if (it) onReactivateClick() },
-                            enabled = !isLoading,
-                            colors = SwitchDefaults.colors(
-                                uncheckedThumbColor = ReFocusColors.textMuted,
-                                uncheckedTrackColor = ReFocusColors.surfaceSoft,
-                                uncheckedBorderColor = ReFocusColors.border
+                    when (dailyState) {
+                        StrictModeDailyState.ACTIVE_INTERACTIVE -> {
+                            Switch(
+                                checked = true,
+                                onCheckedChange = { onTurnOffClick() },
+                                enabled = !isLoading,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ReFocusColors.textInverse,
+                                    checkedTrackColor = ReFocusColors.accent,
+                                    checkedBorderColor = ReFocusColors.accent
+                                )
                             )
-                        )
-                    }
+                        }
 
-                    StrictModeDailyState.REACTIVATED_LOCKED -> {
-                        Switch(
-                            checked = true,
-                            onCheckedChange = {},
-                            enabled = false,
-                            colors = SwitchDefaults.colors(
-                                disabledCheckedThumbColor = ReFocusColors.textInverse.copy(alpha = 0.85f),
-                                disabledCheckedTrackColor = ReFocusColors.accent.copy(alpha = 0.55f),
-                                disabledCheckedBorderColor = ReFocusColors.border
+                        StrictModeDailyState.DISABLED_TODAY -> {
+                            Switch(
+                                checked = false,
+                                onCheckedChange = { if (it) onReactivateClick() },
+                                enabled = !isLoading,
+                                colors = SwitchDefaults.colors(
+                                    uncheckedThumbColor = ReFocusColors.textMuted,
+                                    uncheckedTrackColor = ReFocusColors.surfaceSoft,
+                                    uncheckedBorderColor = ReFocusColors.border
+                                )
                             )
-                        )
+                        }
+
+                        StrictModeDailyState.REACTIVATED_LOCKED -> {
+                            Switch(
+                                checked = true,
+                                onCheckedChange = {},
+                                enabled = false,
+                                colors = SwitchDefaults.colors(
+                                    disabledCheckedThumbColor = ReFocusColors.textInverse.copy(alpha = 0.85f),
+                                    disabledCheckedTrackColor = ReFocusColors.accent.copy(alpha = 0.55f),
+                                    disabledCheckedBorderColor = ReFocusColors.border
+                                )
+                            )
+                        }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Minimalist circular checkbox controlling the daily automatic activation of Strict Mode.
+ * Keep visually subtle and consistent with the design system.
+ */
+@Composable
+fun CircularCheckbox(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val checkColor = ReFocusColors.accent
+    val borderColor = if (checked) checkColor else ReFocusColors.border
+    val bgColor = if (checked) checkColor else Color.Transparent
+
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(
+                enabled = enabled,
+                role = Role.Checkbox,
+                onClickLabel = "Toggle daily automatic Strict Mode activation"
+            ) { onCheckedChange(!checked) }
+            .semantics(mergeDescendants = true) {
+                stateDescription = if (checked) "Daily auto-activation enabled" else "Daily auto-activation disabled"
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(bgColor)
+                .border(BorderStroke(1.5.dp, borderColor), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            if (checked) {
+                Icon(
+                    imageVector = Icons.Outlined.Check,
+                    contentDescription = null,
+                    tint = ReFocusColors.onAccent,
+                    modifier = Modifier.size(14.dp)
+                )
             }
         }
     }
@@ -232,9 +301,14 @@ fun StrictModeCard(
     isStrictModeEnabled: Boolean,
     isLocked: Boolean,
     isEntitled: Boolean = true,
+    isDailyLimitEnabled: Boolean = true,
     isLoading: Boolean = false,
+    isAutoDailyEnabled: Boolean = false,
+    onToggleAutoDaily: (Boolean) -> Unit = {},
+    onCardClick: () -> Unit = {},
     onToggleStrictMode: (Boolean) -> Unit = {},
     onLockedCardClick: () -> Unit = {},
+    onDisabledClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val dailyState = when {
@@ -246,10 +320,15 @@ fun StrictModeCard(
     StrictModeCard(
         dailyState = dailyState,
         isEntitled = isEntitled,
+        isDailyLimitEnabled = isDailyLimitEnabled,
         isLoading = isLoading,
+        isAutoDailyEnabled = isAutoDailyEnabled,
+        onToggleAutoDaily = onToggleAutoDaily,
+        onCardClick = onCardClick,
         onTurnOffClick = { onToggleStrictMode(false) },
         onReactivateClick = { onToggleStrictMode(true) },
         onLockedCardClick = onLockedCardClick,
+        onDisabledClick = onDisabledClick,
         modifier = modifier
     )
 }

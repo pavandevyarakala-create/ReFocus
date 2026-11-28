@@ -14,7 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.WavingHand
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -27,6 +27,7 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import com.reeltrak.app.core.tour.TooltipPosition
 import com.reeltrak.app.core.tour.TourCoordinator
 import com.reeltrak.app.core.ui.theme.ReFocusColors
+import com.reeltrak.app.core.ui.theme.isReducedMotionPreferred
 import kotlin.math.max
 import kotlin.math.min
 
@@ -50,7 +52,7 @@ fun TourWelcomeDialog(
 ) {
     AlertDialog(
         onDismissRequest = onSkipTour,
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(20.dp),
         title = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -58,21 +60,21 @@ fun TourWelcomeDialog(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(56.dp)
+                        .size(52.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
+                        .background(ReFocusColors.accent.copy(alpha = 0.12f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.WavingHand,
+                        imageVector = Icons.Default.Info,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(28.dp)
+                        tint = ReFocusColors.accent,
+                        modifier = Modifier.size(26.dp)
                     )
                 }
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
-                    text = "Welcome to Re:Focus 👋",
+                    text = "Welcome to Ticks",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
@@ -81,7 +83,7 @@ fun TourWelcomeDialog(
         },
         text = {
             Text(
-                text = "Let's take a quick interactive tour so you know how daily limits, strict mode, and analytics work.",
+                text = "Take a quick 30-second walkthrough of your dashboard, or dive straight in. You can revisit this anytime in Settings.",
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -91,20 +93,24 @@ fun TourWelcomeDialog(
         confirmButton = {
             Button(
                 onClick = onStartTour,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = RoundedCornerShape(12.dp)
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ReFocusColors.accent,
+                    contentColor = ReFocusColors.onAccent
+                )
             ) {
-                Text("Start Tour", fontWeight = FontWeight.Bold)
+                Text("Quick Walkthrough", fontWeight = FontWeight.Bold, color = ReFocusColors.onAccent)
                 Spacer(modifier = Modifier.width(6.dp))
-                Icon(imageVector = Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(imageVector = Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = ReFocusColors.onAccent, modifier = Modifier.size(18.dp))
             }
         },
         dismissButton = {
             TextButton(
                 onClick = onSkipTour,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
             ) {
-                Text("Skip Tour", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("I'll explore on my own", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     )
@@ -322,7 +328,7 @@ fun TourOverlay(
                                 coordinator.endTour()
                                 onFinishTour()
                             },
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
@@ -403,12 +409,13 @@ fun TourOverlay(
                                 }
                             },
                             shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ReFocusColors.accent),
                             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
                         ) {
-                            Text(if (isLastStep) "Done ✓" else "Next", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            Text(if (isLastStep) "Got it" else "Next", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium, color = ReFocusColors.textInverse)
                             if (!isLastStep) {
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Icon(imageVector = Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(imageVector = Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = ReFocusColors.textInverse, modifier = Modifier.size(16.dp))
                             }
                         }
                     }

@@ -6,11 +6,14 @@ import com.reeltrak.app.domain.models.AccessState
 import com.reeltrak.app.domain.models.SubscriptionInfo
 import com.reeltrak.app.domain.models.SubscriptionState
 import com.reeltrak.app.domain.models.SubscriptionStatus
+import com.reeltrak.app.domain.repository.CouponValidationResult
 import com.reeltrak.app.domain.repository.SubscriptionRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -333,15 +336,23 @@ class SubscriptionManager @Inject constructor(
         } catch (e: Exception) {
             android.util.Log.w("SubscriptionManager", "ensureSubscriptionSync failed: ${e.message}", e)
         }
-        try {
-            refreshAuthorizationLease()
-        } catch (e: Exception) {
-            android.util.Log.w("SubscriptionManager", "refreshAuthorizationLease failed: ${e.message}", e)
-        }
-        try {
-            refreshSubscription()
-        } catch (e: Exception) {
-            android.util.Log.w("SubscriptionManager", "refreshSubscription failed: ${e.message}", e)
+        coroutineScope {
+            val leaseJob = async {
+                try {
+                    refreshAuthorizationLease()
+                } catch (e: Exception) {
+                    android.util.Log.w("SubscriptionManager", "refreshAuthorizationLease failed: ${e.message}", e)
+                }
+            }
+            val refreshJob = async {
+                try {
+                    refreshSubscription()
+                } catch (e: Exception) {
+                    android.util.Log.w("SubscriptionManager", "refreshSubscription failed: ${e.message}", e)
+                }
+            }
+            leaseJob.await()
+            refreshJob.await()
         }
 
         val resolved = try {
@@ -406,6 +417,13 @@ class SubscriptionManager @Inject constructor(
             appAuthorizationManager?.updateServerLease(token)
         }
         return result
+    }
+
+    /**
+     * Validates a coupon code with the server via the repository.
+     */
+    suspend fun validateCoupon(code: String): Result<CouponValidationResult> {
+        return subscriptionRepository.validateCoupon(code)
     }
 
     /**

@@ -37,6 +37,9 @@ fun TodayGoalCard(
     currentSavedGoalProvider: () -> Int,
     isLocked: Boolean,
     isEntitled: Boolean = true,
+    isDailyLimitEnabled: Boolean = true,
+    isStrictModeOn: Boolean = false,
+    onToggleDailyLimit: (Boolean) -> Unit = {},
     onSaveGoal: (Int) -> Unit,
     onDailyLimitLockedClick: () -> Unit = {},
     modifier: Modifier = Modifier

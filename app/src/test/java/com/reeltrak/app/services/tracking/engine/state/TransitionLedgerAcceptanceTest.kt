@@ -224,17 +224,20 @@ class TransitionLedgerAcceptanceTest {
     }
 
     @Test
-    fun `production acceptance checks update authorization restore and day manager gates before commit`() {
+    fun `production acceptance checks authorization restore and day manager gates before commit, never update state`() {
         val service = findSourceFile("src/main/java/com/reeltrak/app/services/ReelTrackerService.kt").readText()
         val incrementStart = service.indexOf("private fun incrementProductionCount(): TransitionAcceptance")
         val committedStart = service.indexOf("private fun applyCommittedTransition", incrementStart)
         val incrementBody = service.substring(incrementStart, committedStart)
-        val updateGate = incrementBody.indexOf("if (inAppUpdateManager.isUpdateRequired.value)")
         val lockedGate = incrementBody.indexOf("OperationalMode.LOCKED_OR_EXPIRED")
         val dayManagerCall = incrementBody.indexOf("dayManager.acceptReelTransition(fingerprint, token)")
         val rejectedDayManager = incrementBody.indexOf("durableAcceptance == com.reeltrak.app.services.tracking.ReelCountAcceptance.REJECTED")
 
-        assertTrue(updateGate >= 0 && updateGate < dayManagerCall)
+        // F-012: an available or mandatory app update must never drop reel counts.
+        assertFalse(
+            "incrementProductionCount must not be gated on app-update state",
+            incrementBody.contains("inAppUpdateManager") || incrementBody.contains("isUpdateRequired") || incrementBody.contains("isUpdateAvailable")
+        )
         assertTrue(lockedGate >= 0 && lockedGate < dayManagerCall)
         assertTrue(rejectedDayManager >= 0 && rejectedDayManager < incrementBody.indexOf("TransitionAcceptance.ACCEPTED"))
 

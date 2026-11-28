@@ -81,7 +81,23 @@ data class CloudSubscriptionDto(
 
     @get:PropertyName("mandateStatus")
     @set:PropertyName("mandateStatus")
-    var mandateStatus: String? = null
+    var mandateStatus: String? = null,
+
+    @get:PropertyName("couponCode")
+    @set:PropertyName("couponCode")
+    var couponCode: String? = null,
+
+    @get:PropertyName("renewalCount")
+    @set:PropertyName("renewalCount")
+    var renewalCount: Int = 0,
+
+    @get:PropertyName("isIntroductoryAccess")
+    @set:PropertyName("isIntroductoryAccess")
+    var isIntroductoryAccess: Boolean = false,
+
+    @get:PropertyName("trialConsumed")
+    @set:PropertyName("trialConsumed")
+    var trialConsumed: Boolean = false
 ) {
     /**
      * Converts to domain SubscriptionInfo evaluating access against the authoritative server-anchored timestamp.
@@ -131,6 +147,15 @@ data class CloudSubscriptionDto(
 
         val nextBillingMillis = nextBillingDate?.toDate()?.time
 
+        val effectiveTrialConsumed = trialConsumed ||
+            isIntroductoryAccess ||
+            (trialEndMillis != null && trialEndMillis > 0L) ||
+            (trialStartMillis != null && trialStartMillis > 0L) ||
+            status == SubscriptionStatus.ACTIVE ||
+            status == SubscriptionStatus.CANCELLED ||
+            status == SubscriptionStatus.EXPIRED ||
+            status == SubscriptionStatus.HALTED
+
         // Check if offline lease has expired -> Fail closed immediately
         if (isOfflineLeaseExpired) {
             return SubscriptionInfo(
@@ -145,7 +170,11 @@ data class CloudSubscriptionDto(
                 cancelAtPeriodEnd = cancelAtPeriodEnd,
                 nextBillingDate = nextBillingMillis,
                 accessState = AccessState.LOCKED,
-                lastServerVerificationMs = lastServerVerificationMs
+                lastServerVerificationMs = lastServerVerificationMs,
+                appliedCouponCode = couponCode,
+                renewalCount = renewalCount,
+                isIntroductoryAccess = isIntroductoryAccess,
+                trialConsumed = effectiveTrialConsumed
             )
         }
 
@@ -163,7 +192,11 @@ data class CloudSubscriptionDto(
                 cancelAtPeriodEnd = cancelAtPeriodEnd,
                 nextBillingDate = nextBillingMillis,
                 accessState = AccessState.LOCKED,
-                lastServerVerificationMs = lastServerVerificationMs
+                lastServerVerificationMs = lastServerVerificationMs,
+                appliedCouponCode = couponCode,
+                renewalCount = renewalCount,
+                isIntroductoryAccess = isIntroductoryAccess,
+                trialConsumed = effectiveTrialConsumed
             )
         }
 
@@ -228,7 +261,11 @@ data class CloudSubscriptionDto(
             cancelAtPeriodEnd = cancelAtPeriodEnd,
             nextBillingDate = nextBillingMillis,
             accessState = derivedAccessState,
-            lastServerVerificationMs = lastServerVerificationMs
+            lastServerVerificationMs = lastServerVerificationMs,
+            appliedCouponCode = couponCode,
+            renewalCount = renewalCount,
+            isIntroductoryAccess = isIntroductoryAccess,
+            trialConsumed = effectiveTrialConsumed
         )
     }
 
@@ -337,6 +374,17 @@ data class CloudSubscriptionDto(
                 return false
             }
 
+            fun extractInt(vararg fieldNames: String): Int {
+                for (name in fieldNames) {
+                    val raw = data[name]
+                    if (raw is Number) return raw.toInt()
+                    if (raw is String) {
+                        raw.toIntOrNull()?.let { return it }
+                    }
+                }
+                return 0
+            }
+
             return CloudSubscriptionDto(
                 subscriptionStatus = extractString("subscriptionStatus", "status", "subscription_status", "state") ?: SubscriptionStatus.NONE.name,
                 planId = extractString("planId", "plan_id", "plan"),
@@ -370,7 +418,11 @@ data class CloudSubscriptionDto(
                 lastWebhookEventId = extractString("lastWebhookEventId", "last_webhook_event_id", "eventId", "event_id"),
                 updatedAt = extractTimestamp("updatedAt", "updated_at", "lastUpdated", "last_updated"),
                 premium = extractBoolean("premium", "isPremium", "is_premium", "pro", "isPro", "is_pro"),
-                mandateStatus = extractString("mandateStatus", "mandate_status")
+                mandateStatus = extractString("mandateStatus", "mandate_status"),
+                couponCode = extractString("couponCode", "coupon_code", "appliedCouponCode"),
+                renewalCount = extractInt("renewalCount", "renewal_count"),
+                isIntroductoryAccess = extractBoolean("isIntroductoryAccess", "is_introductory_access", "isIntro"),
+                trialConsumed = extractBoolean("trialConsumed", "trial_consumed", "hasConsumedTrial", "trialClaimed", "trial_claimed")
             )
         }
 
@@ -422,6 +474,17 @@ data class CloudSubscriptionDto(
                 return false
             }
 
+            fun extractInt(vararg fieldNames: String): Int {
+                for (name in fieldNames) {
+                    val raw = snapshot.get(name)
+                    if (raw is Number) return raw.toInt()
+                    if (raw is String) {
+                        raw.toIntOrNull()?.let { return it }
+                    }
+                }
+                return 0
+            }
+
             return CloudSubscriptionDto(
                 subscriptionStatus = extractString("subscriptionStatus", "status", "subscription_status", "state") ?: SubscriptionStatus.NONE.name,
                 planId = extractString("planId", "plan_id", "plan"),
@@ -455,7 +518,11 @@ data class CloudSubscriptionDto(
                 lastWebhookEventId = extractString("lastWebhookEventId", "last_webhook_event_id", "eventId", "event_id"),
                 updatedAt = extractTimestamp("updatedAt", "updated_at", "lastUpdated", "last_updated"),
                 premium = extractBoolean("premium", "isPremium", "is_premium", "pro", "isPro", "is_pro"),
-                mandateStatus = extractString("mandateStatus", "mandate_status")
+                mandateStatus = extractString("mandateStatus", "mandate_status"),
+                couponCode = extractString("couponCode", "coupon_code", "appliedCouponCode"),
+                renewalCount = extractInt("renewalCount", "renewal_count"),
+                isIntroductoryAccess = extractBoolean("isIntroductoryAccess", "is_introductory_access", "isIntro"),
+                trialConsumed = extractBoolean("trialConsumed", "trial_consumed", "hasConsumedTrial", "trialClaimed", "trial_claimed")
             )
         }
     }

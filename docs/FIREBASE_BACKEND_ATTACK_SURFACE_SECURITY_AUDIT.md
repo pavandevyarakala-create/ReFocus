@@ -17,7 +17,7 @@ This comprehensive security assessment audited the complete backend and cloud su
 3. **Edge Cryptographic Signature & JWT Verification:** Cloudflare Worker and Cloud Functions verify RS256 Firebase ID tokens directly against Google's public JWKS certificates and compute constant-time HMAC-SHA256 signatures for payment validation.
 
 ### Critical Vulnerabilities & Gaps Identified:
-1. **Hardcoded Secrets in Legacy Server / Functions Files (`BE-01`):** `functions/index.js:L28` and `functions/index.js:L36` contain hardcoded Razorpay test secret keys (`MvcuJz39QJsQXGf0cPSvfgib`) and key IDs as fallbacks.
+1. **Hardcoded Secrets in Legacy Server / Functions Files (`BE-01`):** `functions/index.js:L28` and `functions/index.js:L36` contain hardcoded Razorpay test secret keys (`[REDACTED_RAZORPAY_TEST_KEY_SECRET]`) and key IDs as fallbacks.
 2. **Dual-Backend Codebase Ambiguity (`BE-02`):** The repository maintains three backend entry points: `worker/src/index.js` (Active Cloudflare Worker), `functions/index.js` (Firebase Cloud Functions), and `server.js` (Express backend). `SubscriptionRepositoryImpl.kt` targets the Cloudflare Worker URL (`https://refocus-razorpay-worker.refocus-razorpay-worker.workers.dev`).
 3. **Absence of Firebase App Check (`BE-03`):** No Firebase App Check (Play Integrity on Android) is configured, allowing direct, automated script calls against Firestore and Firebase Auth using public project API keys.
 4. **Permissive CORS & Missing Rate Limiting on Edge Worker (`BE-04`):** All endpoints return `Access-Control-Allow-Origin: *` and lack per-IP/per-UID rate limits.
@@ -122,7 +122,7 @@ service cloud.firestore {
 
 ### A. Firebase Cloud Functions (`functions/index.js`)
 - **Status:** Contains implementations of `createRazorpayOrder` and `verifyRazorpayPayment` using Firebase Functions v2 (`onRequest`).
-- **Critical Vulnerability (`BE-01`):** `getKeySecret()` falls back to a plaintext test secret key string: `process.env.RAZORPAY_KEY_SECRET || "MvcuJz39QJsQXGf0cPSvfgib"`.
+- **Critical Vulnerability (`BE-01`):** `getKeySecret()` falls back to a plaintext test secret key string: `process.env.RAZORPAY_KEY_SECRET || "[REDACTED_RAZORPAY_TEST_KEY_SECRET]"`.
 - **Deployment Status:** Inactive in current Android production flow. Android client targets Cloudflare Worker URL.
 
 ### B. Express Server (`server.js`)
@@ -177,7 +177,7 @@ service cloud.firestore {
 - **Severity:** `MEDIUM`
 - **Component:** `functions/index.js`
 - **File Path:** `functions/index.js#L28, #L36`
-- **Current Behavior:** Code falls back to hardcoded string `"MvcuJz39QJsQXGf0cPSvfgib"` if secret resolution fails.
+- **Current Behavior:** Code falls back to hardcoded string `"[REDACTED_RAZORPAY_TEST_KEY_SECRET]"` if secret resolution fails.
 - **Security Impact:** Credential leakage in source repository.
 - **Remediation:** Remove fallback string and require mandatory secret resolution via `defineSecret`.
 

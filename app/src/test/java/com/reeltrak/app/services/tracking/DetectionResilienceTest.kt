@@ -15,26 +15,31 @@ class DetectionResilienceTest {
         classification: SnapshotClassification,
         creator: String = "creator",
         caption: String = "reel caption",
-        timestamp: Long = 100L
+        timestamp: Long = 100L,
+        platform: String = "Instagram"
     ) = DetectionSnapshot(
         timestamp = timestamp,
         classification = classification,
-        fingerprint = SemanticFingerprint(creator, caption, "audio", "Instagram"),
-        platform = "Instagram"
+        fingerprint = SemanticFingerprint(creator, caption, "audio", platform),
+        platform = platform
     )
 
     @Test
     fun `missing reel anchor gets a bounded retry and a committed result is applied`() {
-        val gate = InconclusiveSnapshotGate()
-        val increments = mutableListOf<Int>()
-        val ledger = TransitionLedger(onIncrement = { increments += 1 })
-        val missingAnchor = snapshot(SnapshotClassification.INCONCLUSIVE)
+        for (platform in listOf("Instagram", "YouTube")) {
+            val gate = InconclusiveSnapshotGate()
+            val increments = mutableListOf<Int>()
+            val ledger = TransitionLedger(onIncrement = { increments += 1 })
+            val missingAnchor = snapshot(SnapshotClassification.INCONCLUSIVE, platform = platform)
 
-        assertNull(gate.resolve(missingAnchor, 100L))
-        val recovered = gate.resolve(snapshot(SnapshotClassification.COMMITTED), 100L)
-        assertEquals(SnapshotClassification.COMMITTED, recovered?.classification)
-        assertTrue(ledger.process(recovered!!))
-        assertEquals(1, increments.size)
+            assertNull(gate.resolve(missingAnchor, 100L))
+            assertTrue("Inconclusive $platform snapshot must not reach counting", increments.isEmpty())
+
+            val recovered = gate.resolve(snapshot(SnapshotClassification.COMMITTED, platform = platform), 100L)
+            assertEquals(SnapshotClassification.COMMITTED, recovered?.classification)
+            assertTrue(ledger.process(recovered!!))
+            assertEquals("Recovered $platform snapshot should count normally", 1, increments.size)
+        }
     }
 
     @Test

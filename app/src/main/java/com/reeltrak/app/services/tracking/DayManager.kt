@@ -29,12 +29,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import javax.inject.Inject
 import javax.inject.Singleton
-import androidx.work.Constraints
-import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
-import com.reeltrak.app.core.sync.SyncWorker
 import com.reeltrak.app.core.sync.SyncManager
 import com.reeltrak.app.data.security.authorization.AppAuthorizationManager
 import com.reeltrak.app.data.security.authorization.AuthorizationToken
@@ -174,10 +169,10 @@ class DayManager @Inject constructor(
 
     init {
         setupBroadcastReceiver()
-        try {
-            WorkManager.getInstance(context).cancelUniqueWork("FirebaseSync")
-        } catch (_: Exception) {}
         managerScope.launch {
+            try {
+                WorkManager.getInstance(context).cancelUniqueWork("FirebaseSync")
+            } catch (_: Exception) {}
             actionMutex.withLock {
                 activeAccountScopeDao.getActiveScope()?.let(ReelCountAccountScope::setCurrent)
                 val todayStr = getCurrentDateString()
@@ -204,6 +199,25 @@ class DayManager @Inject constructor(
                 updatedAt = timeProvider.currentTimeMillis()
             )
             dailyReelDataDao.insertOrReplace(finalizedHistorical)
+
+            // Trigger reset notification if not already shown for today
+            try {
+                val lastSummaryTime = preferencesRepository.lastDailySummaryDate.first()
+                val lastSummaryDateStr = if (lastSummaryTime > 0L) {
+                    java.time.Instant.ofEpochMilli(lastSummaryTime)
+                        .atZone(java.time.ZoneId.systemDefault())
+                        .toLocalDate()
+                        .format(DateTimeFormatter.ISO_LOCAL_DATE)
+                } else null
+
+                if (lastSummaryDateStr != todayStr && latestRecord.dailyGoal > 0) {
+                    preferencesRepository.setLastDailySummaryDate(timeProvider.currentTimeMillis())
+                    val savedStreak = latestRecord.totalReelsCount <= latestRecord.dailyGoal
+                    notificationManager.showDailySummaryNotification(savedStreak)
+                }
+            } catch (e: Exception) {
+                Log.w("DayManager", "Failed to evaluate daily reset notification", e)
+            }
         }
 
         _currentDateString.value = todayStr
@@ -357,17 +371,23 @@ class DayManager @Inject constructor(
         if (stats == null) {
             val lastStats = dailyReelDataDao.getLatestHistoricalDataSync(dateStr)
             val defaultLimit = preferencesRepository.defaultDailyLimit.first()
-            val carryOverLimit = when {
-                lastStats != null && lastStats.dailyGoal > 0 -> lastStats.dailyGoal
-                defaultLimit > 0 -> defaultLimit
-                else -> lastStats?.dailyGoal ?: defaultLimit.coerceAtLeast(0)
+            val isEntitled = isUserEntitled()
+            val carryOverLimit = if (isEntitled) {
+                when {
+                    lastStats != null && lastStats.dailyGoal > 0 -> lastStats.dailyGoal
+                    defaultLimit > 0 -> defaultLimit
+                    else -> lastStats?.dailyGoal ?: defaultLimit.coerceAtLeast(0)
+                }
+            } else {
+                0
             }
+            val autoStrict = preferencesRepository.isStrictModeAutoDailyEnabled.first()
             stats = DailyReelData(
                 dateString = dateStr,
                 totalReelsCount = 0,
                 dailyGoal = carryOverLimit,
                 isLimitLocked = false,
-                isStrictModeOn = true,
+                isStrictModeOn = if (autoStrict) true else false,
                 isStrictModeLocked = false,
                 updatedAt = timeProvider.currentTimeMillis(),
                 syncStatus = 1
@@ -379,7 +399,7 @@ class DayManager @Inject constructor(
                 preferencesRepository.setDefaultDailyLimit(carryOverLimit)
                 preferencesRepository.setDailyIntent(carryOverLimit)
             }
-            Log.i("DAY_RESET", "oldDate=${_currentDateString.value} newDate=$dateStr reason=LOCAL_DATE_CHANGED StrictMode=AUTO_ON LimitLock=UNLOCKED DailyLimit=$carryOverLimit")
+            Log.i("DAY_RESET", "oldDate=${_currentDateString.value} newDate=$dateStr reason=LOCAL_DATE_CHANGED StrictMode=${if (autoStrict) "AUTO_ON" else "OFF"} LimitLock=UNLOCKED DailyLimit=$carryOverLimit")
         } else {
             // MONOTONIC INVARIANT PROTECTION:
             // For the SAME local date, the count can ONLY increase.
@@ -394,7 +414,7 @@ class DayManager @Inject constructor(
             }
 
             // If existing row has unconfigured limit (<= 0), check if preferences have a restored limit
-            if (stats.dailyGoal <= 0) {
+            if (stats.dailyGoal <= 0 && isUserEntitled()) {
                 val lastStats = dailyReelDataDao.getLatestHistoricalDataSync(dateStr)
                 val defaultLimit = preferencesRepository.defaultDailyLimit.first()
                 val carryOverLimit = when {
@@ -447,8 +467,9 @@ class DayManager @Inject constructor(
                 }
             } else {
                 // The user has NOT consumed their daily OFF allowance today:
-                // Strict Mode must unconditionally start ON and unlocked for every new calendar day.
-                if (!stats.isStrictModeOn || stats.isStrictModeLocked) {
+                // Strict Mode starts ON if automatic daily activation is enabled.
+                val autoStrict = preferencesRepository.isStrictModeAutoDailyEnabled.first()
+                if (autoStrict && (!stats.isStrictModeOn || stats.isStrictModeLocked)) {
                     stats = stats.copy(isStrictModeOn = true, isStrictModeLocked = false)
                     dailyReelDataDao.insertOrReplace(stats)
                     preferencesRepository.setStrictModeLocked(false)
@@ -574,12 +595,13 @@ class DayManager @Inject constructor(
                     updatedAt = timeProvider.currentTimeMillis()
                 )
             } else {
+                val autoStrict = preferencesRepository.isStrictModeAutoDailyEnabled.first()
                 DailyReelData(
                     dateString = dateStr,
                     totalReelsCount = 0,
                     dailyGoal = goal,
                     isLimitLocked = false,
-                    isStrictModeOn = true,
+                    isStrictModeOn = if (autoStrict) true else false,
                     isStrictModeLocked = false,
                     updatedAt = timeProvider.currentTimeMillis(),
                     syncStatus = 1
@@ -708,8 +730,8 @@ class DayManager @Inject constructor(
         val authMgr = effectiveAuthManager ?: run {
             return allowUnconfiguredAuthForTesting && ReelCountAccountScope.current == "local"
         }
-        val currentUid = authMgr.currentUidProvider()
-        return ReelCountAccountScope.current == ReelCountAccountScope.fromUid(currentUid)
+        val targetUid = authMgr.currentUidProvider()
+        return ReelCountAccountScope.current == ReelCountAccountScope.fromUid(targetUid)
     }
 
     internal fun isCountAuthorizedForTesting(token: AuthorizationToken?): Boolean = isCountAuthorized(token)

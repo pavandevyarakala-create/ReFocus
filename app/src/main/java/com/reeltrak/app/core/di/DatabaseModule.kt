@@ -270,13 +270,20 @@ object DatabaseModule {
             ReelTrakDatabase::class.java,
             "reeltrak_db"
         )
+        .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
         .addMigrations(*ALL_MIGRATIONS)
         .addCallback(object : androidx.room.RoomDatabase.Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
                 try {
-                    db.execSQL("UPDATE daily_reel_data SET account_scope = 'local' WHERE account_scope = '__legacy_unassigned__'")
-                    db.execSQL("UPDATE local_restore_journal SET account_scope = 'local' WHERE account_scope = '__legacy_unassigned__'")
+                    val hasLegacyData = db.query("SELECT 1 FROM daily_reel_data WHERE account_scope = '__legacy_unassigned__' LIMIT 1").use { it.moveToFirst() }
+                    if (hasLegacyData) {
+                        db.execSQL("UPDATE daily_reel_data SET account_scope = 'local' WHERE account_scope = '__legacy_unassigned__'")
+                    }
+                    val hasLegacyJournal = db.query("SELECT 1 FROM local_restore_journal WHERE account_scope = '__legacy_unassigned__' LIMIT 1").use { it.moveToFirst() }
+                    if (hasLegacyJournal) {
+                        db.execSQL("UPDATE local_restore_journal SET account_scope = 'local' WHERE account_scope = '__legacy_unassigned__'")
+                    }
                 } catch (_: Exception) {}
             }
         })

@@ -29,7 +29,12 @@ import com.reeltrak.app.features.auth.LoginViewModel
 import com.reeltrak.app.features.auth.StartupAuthState
 import dagger.Lazy
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -49,6 +54,11 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
 
     @Inject
     lateinit var dayManager: Lazy<com.reeltrak.app.services.tracking.DayManager>
+
+    @Inject
+    lateinit var reelNotificationManager: Lazy<com.reeltrak.app.services.notifications.ReelNotificationManager>
+
+    private var subscriptionSyncJob: Job? = null
 
     private val updateLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -83,30 +93,55 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
     override fun onDestroy() {
         super.onDestroy()
         android.util.Log.d("STARTUP_DEBUG", "MainActivity: onDestroy() called")
+        subscriptionSyncJob?.cancel()
+        subscriptionSyncJob = null
         razorpayPurchaseService.detachActivity()
     }
 
     override fun onResume() {
         super.onResume()
         val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-        android.util.Log.d("STARTUP_DEBUG", "MainActivity: onResume() called. currentUser UID=$uid")
+        android.util.Log.d("STARTUP_DEBUG", "MainActivity: onResume() called. signedIn=${!uid.isNullOrBlank()}")
         razorpayPurchaseService.attachActivity(this)
         razorpayPurchaseService.onActivityResumed()
 
         inAppUpdateManager.resumeImmediateUpdateIfInProgress(this, updateLauncher)
-        dayManager.get().checkDayTransition()
-        lifecycleScope.launch {
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            dayManager.get().checkDayTransition()
             inAppUpdateManager.checkForUpdate()
+            try {
+                reelNotificationManager.get().checkAndRecoverPendingEjectionNotification()
+            } catch (_: Throwable) {}
         }
 
-        lifecycleScope.launch {
-            // Briefly yield startup priority to splash animation and UI transition before background sync check
-            kotlinx.coroutines.delay(2400)
+        subscriptionSyncJob?.cancel()
+        subscriptionSyncJob = lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val currentUser = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
             if (currentUser == null) {
                 android.util.Log.d("STARTUP_DEBUG", "MainActivity: onResume() skipping subscription sync (user not signed in)")
                 return@launch
             }
+
+            if (razorpayPurchaseService.isPaymentOrVerificationActive()) {
+                android.util.Log.d("STARTUP_DEBUG", "MainActivity: onResume() checkout or verification is active; deferring subscription sync")
+                try {
+                    withTimeout(60_000L) {
+                        razorpayPurchaseService.checkoutState
+                            .filter { !razorpayPurchaseService.isPaymentOrVerificationActive() }
+                            .first()
+                    }
+                    android.util.Log.d("STARTUP_DEBUG", "MainActivity: onResume() payment/verification finished; resuming deferred background sync")
+                } catch (timeout: TimeoutCancellationException) {
+                    android.util.Log.w("STARTUP_DEBUG", "MainActivity: onResume() timed out awaiting checkout/verification; proceeding with sync safety check")
+                }
+            }
+
+            val activeUser = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+            if (activeUser == null) {
+                android.util.Log.d("STARTUP_DEBUG", "MainActivity: onResume() skipping deferred subscription sync (user signed out)")
+                return@launch
+            }
+
             android.util.Log.d("STARTUP_DEBUG", "MainActivity: onResume() triggering background freshness checks")
             val currentStatus = subscriptionManager.get().currentStatus()
             if (currentStatus == com.reeltrak.app.domain.models.SubscriptionStatus.NONE) {
@@ -122,40 +157,41 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
         }
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("open_counter_appearance", false)) {
+            com.reeltrak.app.core.navigation.CounterNavigationChannel.triggerOpenCounterAppearance()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra("open_counter_appearance", false) == true) {
+            com.reeltrak.app.core.navigation.CounterNavigationChannel.triggerOpenCounterAppearance()
+        }
         val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-        android.util.Log.d("STARTUP_DEBUG", "MainActivity: onCreate() called. savedInstanceState=${savedInstanceState != null}, currentUser UID=$uid")
+        android.util.Log.d("STARTUP_DEBUG", "MainActivity: onCreate() called. savedInstanceState=${savedInstanceState != null}, signedIn=${!uid.isNullOrBlank()}")
         razorpayPurchaseService.attachActivity(this)
 
         lifecycleScope.launch {
-            inAppUpdateManager.checkForUpdate()
+            preferencesRepository.hasCompletedOnboarding.collect { completed ->
+                if (completed) {
+                    inAppUpdateManager.checkForUpdate()
+                }
+            }
         }
         
         setContent {
             val updateStatus by inAppUpdateManager.updateStatus.collectAsStateWithLifecycle()
-            val isUpdateRequired = updateStatus == com.reeltrak.app.core.update.AppUpdateStatus.UPDATE_REQUIRED ||
-                    updateStatus == com.reeltrak.app.core.update.AppUpdateStatus.UPDATE_FAILED ||
-                    updateStatus == com.reeltrak.app.core.update.AppUpdateStatus.UPDATE_IN_PROGRESS
-
-            val permissionLauncher = rememberLauncherForActivityResult(
-                ActivityResultContracts.RequestPermission()
-            ) { isGranted ->
-                // Handled
-            }
-
-            LaunchedEffect(Unit) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val permission = Manifest.permission.POST_NOTIFICATIONS
-                    if (ContextCompat.checkSelfPermission(this@MainActivity, permission) != PackageManager.PERMISSION_GRANTED) {
-                        permissionLauncher.launch(permission)
-                    }
-                }
-            }
+            // F-012: full-app lock only for mandatory (Play priority >= 4) updates.
+            // UPDATE_AVAILABLE (normal priority) leaves the app usable.
+            val isUpdateRequired = com.reeltrak.app.core.update.AppUpdatePolicy.isAppLocked(updateStatus)
             
             val loginViewModel: LoginViewModel = hiltViewModel()
             val authState by loginViewModel.startupAuthState.collectAsStateWithLifecycle()
+            val isOnboardingNeeded by loginViewModel.isOnboardingNeededFlow.collectAsStateWithLifecycle()
 
             var isSplashAnimationFinished by androidx.compose.runtime.remember {
                 androidx.compose.runtime.mutableStateOf(false)
@@ -164,29 +200,37 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                 androidx.compose.runtime.mutableStateOf(true)
             }
             var shouldWarmUpApp by androidx.compose.runtime.remember {
-                androidx.compose.runtime.mutableStateOf(!isSplashActive)
+                androidx.compose.runtime.mutableStateOf(true)
             }
 
-            LaunchedEffect(Unit) {
-                if (isSplashActive) {
-                    // Keep main thread 100% dedicated to smooth 60 FPS logo animation.
-                    // Warm up RootNavigation, ViewModels, and Dashboard during the static completed-logo hold.
-                    kotlinx.coroutines.delay(920)
-                    shouldWarmUpApp = true
-                    kotlinx.coroutines.delay(80) // ~1000ms mark
+            LaunchedEffect(isOnboardingNeeded) {
+                if (isOnboardingNeeded == false) {
                     razorpayPurchaseService.preload(this@MainActivity)
                 }
             }
 
-            // Splash stays active as the visual cover until BOTH the animation sequence finishes
-            // AND background authentication/session verification has resolved.
-            LaunchedEffect(isSplashAnimationFinished, authState) {
-                if (isSplashAnimationFinished && authState != StartupAuthState.CHECKING) {
-                    isSplashActive = false
+            // Splash stays active as the visual cover until:
+            // 1. Fresh installation: Logo animation finishes -> instantly show Onboarding (zero auth delay).
+            // 2. Returning installation: Logo animation finishes AND background auth has resolved -> show Dashboard/Login.
+            LaunchedEffect(isSplashAnimationFinished, authState, isOnboardingNeeded) {
+                if (isSplashAnimationFinished) {
+                    if (isOnboardingNeeded == true) {
+                        isSplashActive = false
+                    } else if (authState != StartupAuthState.CHECKING) {
+                        isSplashActive = false
+                    }
                 }
             }
             
-            com.reeltrak.app.core.ui.theme.GenesisTheme(darkTheme = false) {
+            val appThemeMode by preferencesRepository.appThemeMode.collectAsStateWithLifecycle(initialValue = com.reeltrak.app.domain.models.ThemeMode.SYSTEM)
+            val isSystemDark = androidx.compose.foundation.isSystemInDarkTheme()
+            val isAppDark = when (appThemeMode) {
+                com.reeltrak.app.domain.models.ThemeMode.DARK -> true
+                com.reeltrak.app.domain.models.ThemeMode.LIGHT -> false
+                com.reeltrak.app.domain.models.ThemeMode.SYSTEM -> isSystemDark
+            }
+            
+            com.reeltrak.app.core.ui.theme.GenesisTheme(darkTheme = isAppDark) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
@@ -212,7 +256,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 visible = isSplashActive,
                                 enter = androidx.compose.animation.EnterTransition.None,
                                 exit = androidx.compose.animation.fadeOut(
-                                    animationSpec = androidx.compose.animation.core.tween(durationMillis = 300)
+                                    animationSpec = androidx.compose.animation.core.tween(durationMillis = 150)
                                 )
                             ) {
                                 com.reeltrak.app.features.splash.ui.ReFocusSplashScreen(

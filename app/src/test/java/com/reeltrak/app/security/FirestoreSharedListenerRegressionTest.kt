@@ -66,6 +66,21 @@ class FirestoreSharedListenerRegressionTest {
         throw AssertionError("Could not locate source file: $relativePath across workspace")
     }
 
+    private suspend fun awaitCondition(
+        timeoutMs: Long = 5000L,
+        pollIntervalMs: Long = 10L,
+        condition: () -> Boolean
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return
+            delay(pollIntervalMs)
+        }
+        if (!condition()) {
+            throw AssertionError("Condition not met within $timeoutMs ms")
+        }
+    }
+
     // =========================================================================
     // Contract & Source Code Verifications
     // =========================================================================
@@ -203,12 +218,19 @@ class FirestoreSharedListenerRegressionTest {
         val receivedUnlocked = CopyOnWriteArrayList<Boolean>()
         val job4 = testScope.launch { isAppUnlockedFlow.collect { receivedUnlocked.add(it) } }
 
-        delay(50)
+        awaitCondition { activeListeners.get() == 1 }
 
         // CRITICAL CHECK: Even with 4 concurrent collectors across the app,
         // exactly ONE listener was ever created and exactly ONE is active.
         assertEquals("Total listener registrations must be exactly 1 despite 4 collectors", 1, totalRegistrations.get())
         assertEquals("Active listener count must be exactly 1", 1, activeListeners.get())
+
+        awaitCondition {
+            receivedStates.any { it is SubscriptionState.Success } &&
+            receivedInfos.any { it.status == SubscriptionStatus.ACTIVE } &&
+            receivedAccess.contains(AccessState.ACTIVE) &&
+            receivedUnlocked.contains(true)
+        }
 
         // Verify all 4 collectors received correct values
         assertTrue("Collector 1 received success state", receivedStates.any { it is SubscriptionState.Success })
@@ -260,19 +282,19 @@ class FirestoreSharedListenerRegressionTest {
         val collectedValues = CopyOnWriteArrayList<SubscriptionState>()
         val collectorJob = testScope.launch { sharedState.collect { collectedValues.add(it) } }
 
-        delay(50)
+        awaitCondition { activeListeners.get() == 1 && currentListenedUid.get() == "user_initial" }
         assertEquals("Active listener count must be 1 for user_initial", 1, activeListeners.get())
         assertEquals("user_initial", currentListenedUid.get())
 
         // Switch to user_secondary
         authFlow.value = "user_secondary"
-        delay(50)
+        awaitCondition { activeListeners.get() == 1 && currentListenedUid.get() == "user_secondary" }
         assertEquals("Active listener count must remain 1 after switch", 1, activeListeners.get())
         assertEquals("user_secondary", currentListenedUid.get())
 
         // Logout: authFlow becomes null
         authFlow.value = null
-        delay(50)
+        awaitCondition { activeListeners.get() == 0 && currentListenedUid.get() == null }
         assertEquals("Active listener count must be 0 after logout", 0, activeListeners.get())
         assertEquals(null, currentListenedUid.get())
 
@@ -310,7 +332,7 @@ class FirestoreSharedListenerRegressionTest {
         val job1 = testScope.launch { sharedState.collect { } }
         val job2 = testScope.launch { sharedState.collect { } }
 
-        delay(50)
+        awaitCondition { activeListeners.get() == 1 }
         assertEquals("Active listeners must be 1 while collectors are active", 1, activeListeners.get())
 
         // Cancel job1: job2 is still collecting -> listener stays active
@@ -321,7 +343,7 @@ class FirestoreSharedListenerRegressionTest {
         // Cancel job2: all collectors gone
         job2.cancel()
         // Wait longer than stopTimeoutMs (150ms)
-        delay(250)
+        awaitCondition(timeoutMs = 2000L) { activeListeners.get() == 0 }
 
         // Upstream must have unsubscribed and removed the snapshot listener
         assertEquals("Active listeners must drop to 0 when all collectors leave after timeout", 0, activeListeners.get())
@@ -351,28 +373,28 @@ class FirestoreSharedListenerRegressionTest {
         mockRepoInfoFlow.emit(
             AccountAccessInfo(accountStatus = AccountStatus.ACTIVE, accountType = AccountType.NORMAL, isLoading = false)
         )
-        delay(30)
+        awaitCondition { accountStatus.value == AccountStatus.ACTIVE }
         assertEquals(AccountStatus.ACTIVE, accountStatus.value)
 
         // 2. Repository emits RESTRICTED
         mockRepoInfoFlow.emit(
             AccountAccessInfo(accountStatus = AccountStatus.RESTRICTED, accountType = AccountType.NORMAL, isLoading = false)
         )
-        delay(30)
+        awaitCondition { accountStatus.value == AccountStatus.RESTRICTED }
         assertEquals(AccountStatus.RESTRICTED, accountStatus.value)
 
         // 3. Repository emits PENDING_DELETION
         mockRepoInfoFlow.emit(
             AccountAccessInfo(accountStatus = AccountStatus.PENDING_DELETION, accountType = AccountType.NORMAL, isLoading = false)
         )
-        delay(30)
+        awaitCondition { accountStatus.value == AccountStatus.PENDING_DELETION }
         assertEquals(AccountStatus.PENDING_DELETION, accountStatus.value)
 
         // 4. Repository emits DELETED
         mockRepoInfoFlow.emit(
             AccountAccessInfo(accountStatus = AccountStatus.DELETED, accountType = AccountType.NORMAL, isLoading = false)
         )
-        delay(30)
+        awaitCondition { accountStatus.value == AccountStatus.DELETED }
         assertEquals(AccountStatus.DELETED, accountStatus.value)
 
         testScope.cancel()
@@ -461,14 +483,14 @@ class FirestoreSharedListenerRegressionTest {
         val receivedStatus = CopyOnWriteArrayList<com.reeltrak.app.core.sync.CloudBackupStatus>()
         val settingsJob = testScope.launch { cloudBackupStatusFlow.collect { receivedStatus.add(it) } }
 
-        delay(50)
+        awaitCondition { activeListeners.get() == 1 && totalRegistrations.get() == 1 }
         assertEquals("Backup listener must attach when Settings opens", 1, activeListeners.get())
         assertEquals("Total registrations should be 1", 1, totalRegistrations.get())
         assertTrue("Settings received status", receivedStatus.any { it.isRestricted })
 
         // User leaves Settings screen -> subscriber cancelled
         settingsJob.cancel()
-        delay(stopTimeoutMs + 100) // Wait beyond 150ms timeout
+        awaitCondition(timeoutMs = 2000L) { activeListeners.get() == 0 }
 
         // Listener must be cleanly removed
         assertEquals("Backup listener must detach 5s after exiting Settings", 0, activeListeners.get())
@@ -510,19 +532,19 @@ class FirestoreSharedListenerRegressionTest {
         val received = CopyOnWriteArrayList<com.reeltrak.app.core.sync.CloudBackupStatus>()
         val job = testScope.launch { cloudBackupStatusFlow.collect { received.add(it) } }
 
-        delay(50)
+        awaitCondition { activeListeners.get() == 1 && received.isNotEmpty() }
         assertEquals("Active listener for user_a", 1, activeListeners.get())
         assertTrue(received.last().isRestricted)
 
         // Sign out: authFlow becomes null
         authFlow.value = null
-        delay(50)
+        awaitCondition { activeListeners.get() == 0 && received.isNotEmpty() && !received.last().isRestricted }
         assertEquals("Listener must detach on sign-out", 0, activeListeners.get())
         assertFalse("State after sign-out must be reset to unrestricted DEFAULT", received.last().isRestricted)
 
         // Switch to user_b
         authFlow.value = "user_b"
-        delay(50)
+        awaitCondition { activeListeners.get() == 1 }
         assertEquals("Listener attaches for user_b", 1, activeListeners.get())
 
         job.cancel()

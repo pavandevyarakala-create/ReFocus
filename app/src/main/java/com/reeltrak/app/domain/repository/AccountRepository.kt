@@ -25,6 +25,11 @@ interface AccountRepository {
     suspend fun checkAccountStatus(userId: String): Result<AccountStatus>
 
     /**
+     * Returns locally cached account access info from memory or Firestore cache without network I/O.
+     */
+    suspend fun getCachedAccountAccessInfo(userId: String): AccountAccessInfo? = null
+
+    /**
      * Freshly fetches the authoritative account access info from Firestore for the given user ID.
      */
     suspend fun checkAccountAccessInfo(userId: String): Result<AccountAccessInfo>

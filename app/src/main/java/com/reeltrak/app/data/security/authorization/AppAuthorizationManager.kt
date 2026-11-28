@@ -119,7 +119,7 @@ open class AppAuthorizationManager @Inject constructor(
         // Attempt restoring unexpired server lease from secure local cache asynchronously off the main thread
         scope.launch {
             val restored = loadCachedLease()
-            android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: async cached lease restored=$restored, activeToken=${currentActiveToken?.uid}")
+            android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: async cached lease restored=$restored, hasActiveToken=${currentActiveToken != null}")
         }
 
         scope.launch {
@@ -143,12 +143,12 @@ open class AppAuthorizationManager @Inject constructor(
         }
         scope.launch {
             try {
-                android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: launchServerLeaseFetch executing for UID=$uid")
+                android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: launchServerLeaseFetch executing")
                 val result = subscriptionRepository.fetchAuthorizationLease()
                 if (result.isSuccess) {
                     val token = result.getOrThrow()
                     updateServerLease(token)
-                    android.util.Log.i("STARTUP_DEBUG", "AppAuthorizationManager: launchServerLeaseFetch successfully updated lease for UID=${token.uid}")
+                    android.util.Log.i("STARTUP_DEBUG", "AppAuthorizationManager: launchServerLeaseFetch successfully updated lease")
                 } else {
                     android.util.Log.w("STARTUP_DEBUG", "AppAuthorizationManager: launchServerLeaseFetch failed: ${result.exceptionOrNull()?.message}")
                 }
@@ -191,8 +191,8 @@ open class AppAuthorizationManager @Inject constructor(
         }
 
         val verified = verifyToken(lease)
-        Log.d("SUB_DEBUG_AUTHORIZATION", "updateServerLease: leaseUID=${lease.uid}, accessMode=${lease.accessMode}, expiresAtMs=${lease.expiresAtMs}, validUntilMs=${lease.leaseValidUntilMs}, integrityDigest=${lease.integrityDigest}, verified=$verified")
-        android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: updateServerLease verifyToken=$verified for UID=${lease.uid}")
+        Log.d("SUB_DEBUG_AUTHORIZATION", "updateServerLease: accessMode=${lease.accessMode}, expiresAtMs=${lease.expiresAtMs}, validUntilMs=${lease.leaseValidUntilMs}, verified=$verified")
+        android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: updateServerLease verifyToken=$verified")
         if (!verified) {
             Log.w(TAG, "Ingested server lease failed structural verification.")
             return false
@@ -202,8 +202,8 @@ open class AppAuthorizationManager @Inject constructor(
         persistLease(lease)
         val state = AuthorizationState.Authorized(lease)
         _authorizationState.value = state
-        Log.i(TAG, "Valid server lease accepted for user ${lease.uid}, valid until ${lease.leaseValidUntilMs}")
-        android.util.Log.i("STARTUP_DEBUG", "AppAuthorizationManager: Valid server lease accepted and active! UID=${lease.uid}, validUntil=${lease.leaseValidUntilMs}")
+        Log.i(TAG, "Valid server lease accepted, valid until ${lease.leaseValidUntilMs}")
+        android.util.Log.i("STARTUP_DEBUG", "AppAuthorizationManager: Valid server lease accepted and active; validUntil=${lease.leaseValidUntilMs}")
         return true
     }
 
@@ -304,7 +304,7 @@ open class AppAuthorizationManager @Inject constructor(
             }
             _authorizationState.value = state
             val (authoritativeNow, isCalibrated) = subscriptionTimeAuthority.getAuthoritativeSubscriptionTime()
-            Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [INITIALIZING]: UID=$uid, serverTime=$authoritativeNow (calibrated=$isCalibrated) -> state=$state")
+            Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [INITIALIZING]: serverTime=$authoritativeNow (calibrated=$isCalibrated) -> state=$state")
             return state
         }
 
@@ -315,7 +315,7 @@ open class AppAuthorizationManager @Inject constructor(
                 currentActiveToken = null
                 clearPersistedLease()
                 _authorizationState.value = state
-                Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [HALTED]: UID=$uid -> state=$state")
+                Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [HALTED] -> state=$state")
                 return state
             }
             SubscriptionStatus.EXPIRED -> {
@@ -331,7 +331,7 @@ open class AppAuthorizationManager @Inject constructor(
                     currentActiveToken = null
                     clearPersistedLease()
                     _authorizationState.value = state
-                    Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [EXPIRED]: UID=$uid -> state=$state")
+                    Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [EXPIRED] -> state=$state")
                     return state
                 } else {
                     Log.w("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState: Suppressing EXPIRED lock because trial/paid date is still in future (trialEnd=${info.trialEnd}, paidEnd=${info.currentPeriodEnd}, now=$effectiveNow, accessState=${info.accessState})")
@@ -356,13 +356,13 @@ open class AppAuthorizationManager @Inject constructor(
                 currentActiveToken = null
                 val state = AuthorizationState.FinalSyncGrace(activeLease)
                 _authorizationState.value = state
-                Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [GRACE]: UID=$uid, serverTime=$effectiveNow (calibrated=$isCalibrated) -> state=$state")
+                Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [GRACE]: serverTime=$effectiveNow (calibrated=$isCalibrated) -> state=$state")
                 return state
             }
 
             val state = AuthorizationState.Authorized(activeLease)
             _authorizationState.value = state
-            Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [AUTHORIZED]: UID=$uid, serverTime=$effectiveNow (calibrated=$isCalibrated), leaseExpiry=${activeLease.expiresAtMs} -> state=$state")
+            Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [AUTHORIZED]: serverTime=$effectiveNow (calibrated=$isCalibrated), leaseExpiry=${activeLease.expiresAtMs} -> state=$state")
             return state
         } else {
             // No valid server-signed lease available
@@ -404,8 +404,8 @@ open class AppAuthorizationManager @Inject constructor(
             }
             val state = AuthorizationState.Locked(lockReason)
             _authorizationState.value = state
-            Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [NO_LEASE]: UID=$uid, infoAccessState=${info.accessState}, status=${info.status}, periodEnd=${info.currentPeriodEnd}, trialEnd=${info.trialEnd}, serverTime=$effectiveNow (calibrated=$isCalibrated) -> state=$state")
-            android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: recalculateAuthorizationState [NO_LEASE]: UID=$uid, lockReason=$lockReason, accessState=${info.accessState}")
+            Log.d("SUB_DEBUG_AUTHORIZATION", "recalculateAuthorizationState [NO_LEASE]: infoAccessState=${info.accessState}, status=${info.status}, periodEnd=${info.currentPeriodEnd}, trialEnd=${info.trialEnd}, serverTime=$effectiveNow (calibrated=$isCalibrated) -> state=$state")
+            android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: recalculateAuthorizationState [NO_LEASE]: lockReason=$lockReason, accessState=${info.accessState}")
             return state
         }
     }
@@ -439,7 +439,7 @@ open class AppAuthorizationManager @Inject constructor(
             currentIntegrityDigest = currentDigest,
             signatureVerifier = { candidate -> verifyServerSignature(candidate) }
         )
-        android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: verifyToken=$isValid (uid=${token.uid}, expiresAtMs=${token.expiresAtMs}, nowMs=$nowMs)")
+        android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: verifyToken=$isValid (expiresAtMs=${token.expiresAtMs}, nowMs=$nowMs)")
         return isValid
     }
 
@@ -499,13 +499,13 @@ open class AppAuthorizationManager @Inject constructor(
                 signature = jsonObject.get("signature")?.asString ?: ""
             )
             val verified = verifyToken(lease)
-            Log.d("SUB_DEBUG_AUTHORIZATION", "loadCachedLease: cachedUID=${lease.uid}, accessMode=${lease.accessMode}, expiresAtMs=${lease.expiresAtMs}, validUntilMs=${lease.leaseValidUntilMs}, verified=$verified")
-            android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: loadCachedLease verified=$verified for UID=${lease.uid}")
+            Log.d("SUB_DEBUG_AUTHORIZATION", "loadCachedLease: accessMode=${lease.accessMode}, expiresAtMs=${lease.expiresAtMs}, validUntilMs=${lease.leaseValidUntilMs}, verified=$verified")
+            android.util.Log.d("STARTUP_DEBUG", "AppAuthorizationManager: loadCachedLease verified=$verified")
             if (verified) {
                 currentActiveToken = lease
                 _authorizationState.value = AuthorizationState.Authorized(lease)
-                Log.d(TAG, "Restored unexpired server lease from cache for user ${lease.uid}")
-                android.util.Log.i("STARTUP_DEBUG", "AppAuthorizationManager: Successfully restored valid cached lease for user ${lease.uid}!")
+                Log.d(TAG, "Restored unexpired server lease from cache")
+                android.util.Log.i("STARTUP_DEBUG", "AppAuthorizationManager: Successfully restored valid cached lease")
                 return true
             } else {
                 val (authoritativeNow, isCalibrated) = subscriptionTimeAuthority.getAuthoritativeSubscriptionTime()

@@ -44,9 +44,10 @@ import com.reeltrak.app.core.ui.theme.ReFocusTheme
 fun DailyLimitEntitlementDialog(
     isUnauthenticated: Boolean,
     onDismiss: () -> Unit,
-    onPrimaryAction: () -> Unit
+    onPrimaryAction: () -> Unit,
+    darkTheme: Boolean = androidx.compose.foundation.isSystemInDarkTheme()
 ) {
-    ReFocusBrandTheme(darkTheme = false) {
+    ReFocusBrandTheme(darkTheme = darkTheme) {
         val colors = ReFocusTheme.colors
         val containerShape = RoundedCornerShape(24.dp)
 

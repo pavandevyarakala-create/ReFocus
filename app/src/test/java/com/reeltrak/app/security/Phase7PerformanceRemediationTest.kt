@@ -63,7 +63,7 @@ class Phase7PerformanceRemediationTest {
         )
         assertTrue(
             "processLatestUIState must find matching detector",
-            content.contains("detectors.find { it.supports(activePackage) }")
+            content.contains("findActiveDetector(activePackage)")
         )
     }
 

@@ -1,5 +1,7 @@
 package com.reeltrak.app.domain.models
 
+import androidx.compose.runtime.Immutable
+
 /**
  * Encapsulates the master account access status and profile classification.
  *
@@ -8,6 +10,7 @@ package com.reeltrak.app.domain.models
  * - [accountStatus]: ACTIVE or RESTRICTED (RESTRICTED strictly overrides everything)
  * - [accountType]: NORMAL or TESTER (Razorpay review test account)
  */
+@Immutable
 data class AccountAccessInfo(
     val accountStatus: AccountStatus = AccountStatus.ACTIVE,
     val accountType: AccountType = AccountType.NORMAL,

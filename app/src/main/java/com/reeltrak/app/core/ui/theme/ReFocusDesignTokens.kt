@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -38,6 +39,7 @@ import androidx.compose.ui.unit.sp
  *
  * Every visual color in the application belongs to this theme system and has intentional Light + Dark values.
  */
+@Immutable
 data class ReFocusColorPalette(
     // Surface Elevation Hierarchy
     val background: Color,              // Level 0: App Canvas
@@ -163,6 +165,8 @@ data class ReFocusColorPalette(
     val disabled: Color get() = textDisabled
     val selected: Color get() = accentSoft
     val pressed: Color get() = accentPressed
+    val onAccent: Color get() = Color(0xFF121212)
+    val accentText: Color get() = if (isDark) accentHighlight else accentDark
 }
 
 // LIGHT THEME: Warm ivory foundation, crisp white surfaces, charcoal typography, signature lime.
@@ -234,11 +238,11 @@ val ReFocusLightColors = ReFocusColorPalette(
     streakFlame = ReFocusFlameLight,
     streakFlameGlow = ReFocusFlameLightGlow,
 
-    shadowAmbient = Color(0x12151619),
-    shadowSpot = Color(0x18151619),
-    shadowAccent = Color(0x30B8D94E),
+    shadowAmbient = Color(0x12121212),
+    shadowSpot = Color(0x18121212),
+    shadowAccent = Color(0x301DB954),
     specularHighlight = Color(0x80FFFFFF),
-    glowLime = Color(0x1EB8D94E),
+    glowLime = Color(0x1E1DB954),
     scrim = Color(0x66000000),
 
     counterSurface = ReFocusLightSurface,
@@ -323,9 +327,9 @@ val ReFocusDarkColors = ReFocusColorPalette(
 
     shadowAmbient = Color(0x66000000),
     shadowSpot = Color(0x66000000),
-    shadowAccent = Color(0x2EB8D94E),
+    shadowAccent = Color(0x2E1DB954),
     specularHighlight = Color(0x22FFFFFF),
-    glowLime = Color(0x2EB8D94E),
+    glowLime = Color(0x2E1DB954),
     scrim = Color(0xB3000000),
 
     counterSurface = ReFocusDarkSurfaceFloating,
@@ -380,6 +384,8 @@ object ReFocusColors {
     val accentSoft: Color @Composable @ReadOnlyComposable get() = ReFocusTheme.colors.accentSoft
     val accentDark: Color @Composable @ReadOnlyComposable get() = ReFocusTheme.colors.accentDark
     val accentHighlight: Color @Composable @ReadOnlyComposable get() = ReFocusTheme.colors.accentHighlight
+    val onAccent: Color @Composable @ReadOnlyComposable get() = ReFocusTheme.colors.onAccent
+    val accentText: Color @Composable @ReadOnlyComposable get() = ReFocusTheme.colors.accentText
 
     val success: Color @Composable @ReadOnlyComposable get() = ReFocusTheme.colors.success
     val successSoft: Color @Composable @ReadOnlyComposable get() = ReFocusTheme.colors.successSoft
@@ -787,10 +793,15 @@ fun FocusReticleMark(
  */
 @Composable
 fun ReFocusBrandTheme(
-    themeMode: com.reeltrak.app.domain.models.ThemeMode = com.reeltrak.app.domain.models.ThemeMode.LIGHT,
+    themeMode: com.reeltrak.app.domain.models.ThemeMode = com.reeltrak.app.domain.models.ThemeMode.SYSTEM,
     content: @Composable () -> Unit
 ) {
-    val isDark = themeMode == com.reeltrak.app.domain.models.ThemeMode.DARK
+    val isSystemDark = isSystemInDarkTheme()
+    val isDark = when (themeMode) {
+        com.reeltrak.app.domain.models.ThemeMode.DARK -> true
+        com.reeltrak.app.domain.models.ThemeMode.LIGHT -> false
+        com.reeltrak.app.domain.models.ThemeMode.SYSTEM -> isSystemDark
+    }
     val palette = if (isDark) ReFocusDarkColors else ReFocusLightColors
     CompositionLocalProvider(
         LocalReFocusColors provides palette,

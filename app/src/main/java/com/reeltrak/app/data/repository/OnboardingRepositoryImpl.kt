@@ -30,60 +30,53 @@ class OnboardingRepositoryImpl @Inject constructor(
 
     private val TAG = "OnboardingRepo"
 
+    companion object {
+        private val FEATURE_GUIDE_COMPLETED_KEY = booleanPreferencesKey("feature_guide_completed_device")
+    }
+
     /**
-     * Account-aware evaluation of whether the user has completed or skipped the App Tour.
+     * Fresh-install evaluation of whether the user has completed or skipped the Feature Guide.
      *
-     * Local-first evaluation:
-     * - Checks local DataStore cache for the account.
-     * - If not recorded, checks local firstRunDate or defaultDailyLimit to protect returning users.
-     * - Never requires network or Firestore requests.
+     * Invariant:
+     * - Every fresh installation triggers the Feature Guide, regardless of Google sign-in vs Guest.
+     * - Does NOT depend on account age, creation date, firstRunDate, or defaultDailyLimit.
+     * - Once completed, it is persisted locally and does not repeatedly appear on every app open.
      */
     override suspend fun isAppTourCompleted(userId: String?): Boolean = withContext(Dispatchers.IO) {
+        val data = context.onboardingDataStore.data.first()
+
+        // 1. Check local device installation preference
+        val deviceCompleted = data[FEATURE_GUIDE_COMPLETED_KEY]
+        if (deviceCompleted == true) {
+            return@withContext true
+        }
+
+        // 2. Check account-scoped key if user is signed in
         val uid = userId ?: Firebase.auth.currentUser?.uid
-        if (uid.isNullOrBlank()) {
-            // Signed out state
-            return@withContext true
+        if (!uid.isNullOrBlank()) {
+            val accountKey = booleanPreferencesKey("app_tour_completed_$uid")
+            if (data[accountKey] == true) {
+                return@withContext true
+            }
         }
 
-        val accountKey = booleanPreferencesKey("app_tour_completed_$uid")
-
-        // 1. Check local DataStore cache for this specific account
-        val localCompleted = context.onboardingDataStore.data.first()[accountKey]
-        if (localCompleted == true) {
-            return@withContext true
-        }
-
-        // 2. Local-first check: if firstRunDate > 0 or defaultDailyLimit > 0, existing user
-        val firstRunDate = preferencesRepository.firstRunDate.first()
-        if (firstRunDate > 0L) {
-            Log.d(TAG, "Existing user detected via local firstRunDate for $uid. Marking tour completed locally.")
-            setAppTourCompleted(uid, true)
-            return@withContext true
-        }
-
-        val defaultLimit = preferencesRepository.defaultDailyLimit.first()
-        if (defaultLimit > 0) {
-            Log.d(TAG, "Existing user detected via defaultDailyLimit for $uid. Marking tour completed locally.")
-            setAppTourCompleted(uid, true)
-            return@withContext true
-        }
-
-        // Brand-new account without history or recorded onboarding
+        // Fresh installation without completed feature guide
         return@withContext false
     }
 
     override suspend fun setAppTourCompleted(userId: String?, completed: Boolean): Unit = withContext(Dispatchers.IO) {
-        val uid = userId ?: Firebase.auth.currentUser?.uid ?: return@withContext
-        val accountKey = booleanPreferencesKey("app_tour_completed_$uid")
-
-        // Save locally in DataStore (0 remote network calls)
         try {
             context.onboardingDataStore.edit { preferences ->
-                preferences[accountKey] = completed
+                preferences[FEATURE_GUIDE_COMPLETED_KEY] = completed
+                val uid = userId ?: Firebase.auth.currentUser?.uid
+                if (!uid.isNullOrBlank()) {
+                    val accountKey = booleanPreferencesKey("app_tour_completed_$uid")
+                    preferences[accountKey] = completed
+                }
             }
-            Log.d(TAG, "Saved onboarding tour status locally for $uid: $completed")
+            Log.d(TAG, "Saved feature guide status locally: $completed")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to save onboarding preference locally for $uid", e)
+            Log.e(TAG, "Failed to save feature guide preference locally: ${e.javaClass.simpleName}")
         }
     }
 }

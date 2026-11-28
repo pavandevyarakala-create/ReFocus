@@ -1,6 +1,8 @@
 package com.reeltrak.app.features.dashboard.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -173,7 +175,7 @@ fun GoalCalendar(
                                             if (data == null || (data.totalReelsScrolled == 0 && data.dailyGoal <= 0)) {
                                                 Color.Transparent
                                             } else if (data.isUnrestrictedDay) {
-                                                warningColor // Amber indicator for Unrestricted Day
+                                                Color.Transparent
                                             } else if (data.isDriftedDay) {
                                                 errorColor // Error indicator for Drifted Day
                                             } else if (data.isGraceDay) {
@@ -263,23 +265,25 @@ fun GoalCalendar(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = when {
-                                dayEntry.isUnrestrictedDay -> ReFocusColors.warning
-                                dayEntry.isDriftedDay -> ReFocusColors.error
-                                dayEntry.isGraceDay -> ReFocusColors.error.copy(alpha = 0.7f)
-                                else -> ReFocusColors.accent
+                                dayEntry.isUnrestrictedDay -> ReFocusColors.warningText
+                                dayEntry.isDriftedDay -> ReFocusColors.errorText
+                                dayEntry.isGraceDay -> ReFocusColors.errorText.copy(alpha = 0.8f)
+                                else -> ReFocusColors.accentText
                             }
                         )
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            
+            Spacer(modifier = Modifier.height(10.dp))
+
+            @OptIn(ExperimentalLayoutApi::class)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // Gradient Item
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1.2f)) {
+                // 0–100% Gradient Item
+                Column(horizontalAlignment = Alignment.Start, modifier = Modifier.weight(1f)) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -292,17 +296,20 @@ fun GoalCalendar(
                             )
                     )
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text("0% → 100%", style = MaterialTheme.typography.labelSmall, fontSize = 8.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = "0–100%",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
 
                 // Grace Zone Item
-                LegendItem(ReFocusColors.error.copy(alpha = 0.5f), "Grace", Modifier.weight(0.9f))
+                LegendItem(ReFocusColors.error.copy(alpha = 0.5f), "Grace", Modifier.weight(1f))
 
                 // Drifted Day Item
-                LegendItem(ReFocusColors.error, "Drifted", Modifier.weight(0.9f))
-
-                // Unrestricted Day Item
-                LegendItem(ReFocusColors.warning, "Unrestricted", Modifier.weight(1.1f))
+                LegendItem(ReFocusColors.error, "Drifted", Modifier.weight(1f))
             }
         }
     }
@@ -310,7 +317,7 @@ fun GoalCalendar(
 
 @Composable
 private fun LegendItem(color: Color, label: String, modifier: Modifier = Modifier) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = modifier) {
+    Column(horizontalAlignment = Alignment.Start, modifier = modifier) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -319,6 +326,10 @@ private fun LegendItem(color: Color, label: String, modifier: Modifier = Modifie
                 .background(color)
         )
         Spacer(modifier = Modifier.height(4.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall, fontSize = 8.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

@@ -108,6 +108,7 @@ fun AppearanceSettingControl(
 
                     Text(
                         text = subtitle ?: when (currentMode) {
+                            ThemeMode.SYSTEM -> "System • Follow Android device setting"
                             ThemeMode.LIGHT -> "Light • Warm ivory foundation"
                             ThemeMode.DARK -> "Dark • Deep charcoal foundation"
                         },
@@ -122,12 +123,12 @@ fun AppearanceSettingControl(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Dedicated Segmented Pill Selector: [ Light ] [ Dark ]
+            // Dedicated Segmented Pill Selector: [ System ] [ Light ] [ Dark ]
             val trackShape = RoundedCornerShape(999.dp)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(46.dp)
+                    .height(50.dp)
                     .clip(trackShape)
                     .background(colors.surfaceRecessed)
                     .padding(3.dp)
@@ -137,6 +138,15 @@ fun AppearanceSettingControl(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    AppearanceSegmentPill(
+                        mode = ThemeMode.SYSTEM,
+                        label = "System",
+                        icon = Icons.Outlined.BrightnessMedium,
+                        isSelected = currentMode == ThemeMode.SYSTEM,
+                        onClick = { onSelectMode(ThemeMode.SYSTEM) },
+                        modifier = Modifier.weight(1f)
+                    )
+
                     AppearanceSegmentPill(
                         mode = ThemeMode.LIGHT,
                         label = "Light",
@@ -238,30 +248,30 @@ private fun AppearanceSegmentPill(
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 8.dp)
+            modifier = Modifier.padding(horizontal = 4.dp)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = animatedIconColor,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(14.dp)
             )
 
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
 
             Text(
                 text = label,
                 style = ReFocusTheme.Typography.SectionTitle.copy(
                     color = animatedContentColor,
-                    fontSize = 11.sp,
-                    letterSpacing = 0.8.sp,
+                    fontSize = 12.sp,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                 ),
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                maxLines = 1
             )
 
             if (isSelected) {
-                Spacer(modifier = Modifier.width(5.dp))
+                Spacer(modifier = Modifier.width(4.dp))
                 Box(
                     modifier = Modifier
                         .size(4.dp)

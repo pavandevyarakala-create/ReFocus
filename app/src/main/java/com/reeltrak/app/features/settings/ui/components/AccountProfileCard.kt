@@ -39,7 +39,7 @@ import com.reeltrak.app.domain.models.SubscriptionInfo
  * - Ambient radial lime studio glow
  * - 84dp squircle avatar container with 3D specular highlight border
  * - Crisp typography hierarchy
- * - Tactile membership pill badge (RE:FOCUS PRO // ACTIVE)
+ * - Tactile membership pill badge (Ticks Premium // ACTIVE)
  * - Restrained status metadata
  */
 @Composable
@@ -96,7 +96,7 @@ fun AccountProfileCard(
                     )
                 } else {
                     Text(
-                        text = (userData.displayName ?: userData.email ?: "U").take(1).uppercase(),
+                        text = (userData.displayName?.takeIf { it.isNotBlank() } ?: userData.email?.takeIf { it.isNotBlank() } ?: "T").take(1).uppercase(),
                         style = ReFocusTheme.Typography.Headline.copy(
                             color = colors.inkPrimary,
                             fontSize = 32.sp,
@@ -110,8 +110,10 @@ fun AccountProfileCard(
         Spacer(modifier = Modifier.height(14.dp))
 
         // 2. User Identity Typography
+        val resolvedName = userData.displayName?.takeIf { it.isNotBlank() } ?: "Ticks Member"
+        val isGuestMode = userData.email.isNullOrBlank()
         Text(
-            text = userData.displayName?.takeIf { it.isNotBlank() } ?: "Re:Focus Member",
+            text = resolvedName,
             style = ReFocusTheme.Typography.Headline.copy(
                 color = colors.inkPrimary,
                 fontSize = 20.sp,
@@ -124,7 +126,7 @@ fun AccountProfileCard(
         Spacer(modifier = Modifier.height(4.dp))
 
         Text(
-            text = userData.email ?: "Authenticated Account",
+            text = if (isGuestMode) "Local device mode • Not signed in" else userData.email.orEmpty(),
             style = ReFocusTheme.Typography.Body.copy(
                 color = colors.inkSecondary,
                 fontSize = 13.sp
@@ -136,10 +138,10 @@ fun AccountProfileCard(
 
         // 3. Subtle, Understated Membership Status Badge (Borderless, sits directly on canvas)
         val tierLabel = when (accessState) {
-            AccessState.ACTIVE -> "PRO MEMBER"
-            AccessState.TRIAL -> "7-DAY TRIAL"
-            AccessState.INITIALIZING -> "SYNCING"
-            else -> "FREE PLAN"
+            AccessState.ACTIVE -> "Premium Member"
+            AccessState.TRIAL -> "7-Day Trial"
+            AccessState.INITIALIZING -> "Syncing"
+            else -> "Free Plan"
         }
         val dotColor = when (accessState) {
             AccessState.ACTIVE, AccessState.TRIAL -> colors.accentLime
@@ -149,6 +151,7 @@ fun AccountProfileCard(
         val badgeInteraction = remember { MutableInteractionSource() }
         Box(
             modifier = Modifier
+                .defaultMinSize(minHeight = 40.dp)
                 .clip(pillShape)
                 .background(colors.surfaceElevated)
                 .tactilePress(interactionSource = badgeInteraction)
@@ -157,7 +160,8 @@ fun AccountProfileCard(
                     indication = null,
                     onClick = onMembershipClick
                 )
-                .padding(horizontal = 14.dp, vertical = 6.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -174,8 +178,7 @@ fun AccountProfileCard(
                     text = tierLabel,
                     style = ReFocusTheme.Typography.SectionTitle.copy(
                         color = colors.inkPrimary,
-                        fontSize = 11.sp,
-                        letterSpacing = 1.2.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 )

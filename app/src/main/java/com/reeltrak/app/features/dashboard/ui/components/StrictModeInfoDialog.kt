@@ -99,13 +99,12 @@ fun StrictModeInfoDialog(
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
                     Text(
-                        text = "PREMIUM FEATURE",
+                        text = "Premium Feature",
                         style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
                         ),
-                        color = ReFocusColors.accent
+                        color = ReFocusColors.accentText
                     )
                 }
 
@@ -132,11 +131,11 @@ fun StrictModeInfoDialog(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp),
+                        .heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ReFocusColors.accent,
-                        contentColor = ReFocusColors.textInverse
+                        contentColor = ReFocusColors.onAccent
                     )
                 ) {
                     Text(

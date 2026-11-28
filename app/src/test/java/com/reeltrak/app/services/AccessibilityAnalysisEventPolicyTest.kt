@@ -108,7 +108,7 @@ class AccessibilityAnalysisEventPolicyTest {
         assertTrue(process.contains("else if (snapshot.isDiscarded)"))
         assertTrue(process.contains("sessionManager.transitionTo(SessionState.IDLE)"))
         assertTrue(process.contains("overlayStateManager.evaluateVisibility("))
-        assertTrue(process.contains("isOnReels = isActiveScreen && isScreenReady"))
+        assertTrue(process.contains("isOnReels = shouldShowCounter && isScreenReady"))
     }
 
     @Test
@@ -123,11 +123,11 @@ class AccessibilityAnalysisEventPolicyTest {
         assertEquals(20, deferred)
 
         val service = serviceSource()
-        val syncStart = service.indexOf("private fun scheduleOverlaySynchronization()")
+        val syncStart = service.indexOf("private fun scheduleOverlaySynchronization(isScrollTrigger: Boolean)")
         val syncEnd = service.indexOf("\n    }", syncStart)
         val sync = service.substring(syncStart, syncEnd)
         assertTrue(sync.contains("overlaySyncJob?.cancel()"))
-        assertTrue(sync.contains("processingQueue?.request(TrackingAnalysisRequest(now, directionManager.snapshot()))"))
+        assertTrue(sync.contains("processingQueue?.request(TrackingAnalysisRequest(now, directionSnapshot, shouldAuthorizeScroll))"))
         assertFalse(sync.contains("transitionLedger.process"))
     }
 
@@ -261,11 +261,124 @@ class AccessibilityAnalysisEventPolicyTest {
     fun `active root package property is inside root cleanup try finally`() {
         val service = serviceSource()
         val rootRead = service.indexOf("private suspend fun processLatestUIState")
-        val rootRelease = service.indexOf("rootNode.recycle()", rootRead)
-        val packageRead = service.indexOf("val activePackage = rootNode.packageName", rootRead)
+        val processEnd = service.indexOf("private fun strictModeAuthorizedNow", rootRead)
+        val packageRead = service.indexOf("activePackage = rootNode.packageName", rootRead)
+            .takeIf { it >= 0 }
+            ?: service.indexOf("var activePackage = rootNode.packageName", rootRead)
+        val rootCleanupFinally = service.lastIndexOf("} finally {", processEnd)
         assertTrue(packageRead > rootRead)
-        assertTrue(rootRelease > packageRead)
-        assertTrue(service.substring(rootRead, rootRelease).contains("finally"))
+        assertTrue(rootCleanupFinally > packageRead)
+        assertTrue(service.substring(rootCleanupFinally, processEnd).contains("rootNode.recycle()"))
+    }
+
+    @Test
+    fun `in-app content and scroll events for active tracked app do not advance freshness gate`() {
+        val policy = AccessibilityAnalysisEventPolicy()
+        val isTracked = { pkg: String -> pkg == "com.instagram.android" || pkg == "com.google.android.youtube" }
+
+        val contentChangedAdvances = policy.shouldAdvanceFreshnessGate(
+            eventType = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            eventPackage = "com.instagram.android",
+            currentTrackedApp = "com.instagram.android",
+            isTrackedPackage = isTracked
+        )
+        assertFalse("Content change within active tracked app must not advance freshness gate", contentChangedAdvances)
+
+        val scrolledAdvances = policy.shouldAdvanceFreshnessGate(
+            eventType = AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            eventPackage = "com.instagram.android",
+            currentTrackedApp = "com.instagram.android",
+            isTrackedPackage = isTracked
+        )
+        assertFalse("View scrolled within active tracked app must not advance freshness gate", scrolledAdvances)
+
+        val focusedAdvances = policy.shouldAdvanceFreshnessGate(
+            eventType = AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            eventPackage = "com.instagram.android",
+            currentTrackedApp = "com.instagram.android",
+            isTrackedPackage = isTracked
+        )
+        assertFalse("View focused within active tracked app must not advance freshness gate", focusedAdvances)
+    }
+
+    @Test
+    fun `structural and departure events advance freshness gate`() {
+        val policy = AccessibilityAnalysisEventPolicy()
+        val isTracked = { pkg: String -> pkg == "com.instagram.android" || pkg == "com.google.android.youtube" }
+
+        // 1. Structural window state change within tracked app
+        assertTrue(
+            "Window state change within tracked app must advance freshness gate",
+            policy.shouldAdvanceFreshnessGate(
+                eventType = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                eventPackage = "com.instagram.android",
+                currentTrackedApp = "com.instagram.android",
+                isTrackedPackage = isTracked
+            )
+        )
+
+        // 2. Untracked app departure (e.g. WhatsApp, Launcher)
+        assertTrue(
+            "Event from untracked app must advance freshness gate",
+            policy.shouldAdvanceFreshnessGate(
+                eventType = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                eventPackage = "com.whatsapp",
+                currentTrackedApp = "com.instagram.android",
+                isTrackedPackage = isTracked
+            )
+        )
+
+        // 3. Cross-app switch between tracked apps (YouTube -> Instagram)
+        assertTrue(
+            "Event from different tracked app must advance freshness gate",
+            policy.shouldAdvanceFreshnessGate(
+                eventType = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                eventPackage = "com.instagram.android",
+                currentTrackedApp = "com.google.android.youtube",
+                isTrackedPackage = isTracked
+            )
+        )
+
+        // 4. System overlay event
+        assertTrue(
+            "System overlay event must advance freshness gate",
+            policy.shouldAdvanceFreshnessGate(
+                eventType = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                eventPackage = "com.android.systemui",
+                currentTrackedApp = "com.instagram.android",
+                isTrackedPackage = isTracked,
+                isSystemOverlay = { it == "com.android.systemui" }
+            )
+        )
+
+        // 5. Self app overlay event must not advance freshness gate
+        assertFalse(
+            "Self app event must not advance freshness gate",
+            policy.shouldAdvanceFreshnessGate(
+                eventType = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                eventPackage = "com.reeltrak.app",
+                currentTrackedApp = "com.instagram.android",
+                isTrackedPackage = isTracked,
+                isSelfPackage = { it == "com.reeltrak.app" }
+            )
+        )
+    }
+
+    @Test
+    fun `service integrates freshness gate policy and guards snapshot commit with foreground app check`() {
+        val service = serviceSource()
+        assertTrue(
+            "Service must check shouldAdvanceFreshnessGate before advancing freshness gate",
+            service.contains("analysisEventPolicy.shouldAdvanceFreshnessGate")
+        )
+        assertTrue(
+            "Service must check current foreground app before committing snapshot",
+            service.contains("currentForegroundApp != activePackage")
+        )
+        assertTrue(
+            "Service must verify current foreground app is tracked before committing snapshot",
+            service.contains("!sessionManager.isTrackedApp(currentForegroundApp)")
+        )
     }
 
     private fun serviceSource(): String = findSourceFile(

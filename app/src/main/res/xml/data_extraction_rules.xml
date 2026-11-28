@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <!-- Cloud Backup (Google Drive / Android Cloud Backup) -->
+    <cloud-backup>
+        <!-- Include all application files by default (Room databases, shared settings) -->
+        <include domain="database" path="." />
+        <include domain="file" path="." />
+        <include domain="sharedpref" path="." />
+
+        <!-- Exclude onboarding-specific DataStore, markers and temporary states -->
+        <exclude domain="file" path="datastore/onboarding_prefs.preferences_pb" />
+        <exclude domain="file" path="onboarding_prefs.preferences_pb" />
+        <exclude domain="file" path="installation_completed.marker" />
+        <exclude domain="sharedpref" path="onboarding_prefs.xml" />
+    </cloud-backup>
+
+    <!-- Device-to-Device Transfer (Cable, Wi-Fi Direct, Local Migration) -->
+    <device-transfer>
+        <!-- Include all application files by default -->
+        <include domain="database" path="." />
+        <include domain="file" path="." />
+        <include domain="sharedpref" path="." />
+
+        <!-- Exclude onboarding-specific DataStore, markers and temporary states -->
+        <exclude domain="file" path="datastore/onboarding_prefs.preferences_pb" />
+        <exclude domain="file" path="onboarding_prefs.preferences_pb" />
+        <exclude domain="file" path="installation_completed.marker" />
+        <exclude domain="sharedpref" path="onboarding_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

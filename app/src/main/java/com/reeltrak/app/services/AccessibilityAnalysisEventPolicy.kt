@@ -16,6 +16,30 @@ internal class AccessibilityAnalysisEventPolicy(
         else -> false
     }
 
+    /**
+     * Determines whether an incoming accessibility event should advance the departure freshness gate.
+     * Ordinary in-app content changes, scrolling, and focus within the active tracked app do not advance
+     * the gate, preventing playback progress ticks and UI animations from dropping valid reel analyses.
+     *
+     * Advances for structural window state changes, tracked app departures, untracked apps, and system overlays.
+     */
+    fun shouldAdvanceFreshnessGate(
+        eventType: Int,
+        eventPackage: String?,
+        currentTrackedApp: String?,
+        isTrackedPackage: (String) -> Boolean,
+        isSelfPackage: (String?) -> Boolean = { false },
+        isSystemOverlay: (String?) -> Boolean = { false }
+    ): Boolean {
+        if (isSelfPackage(eventPackage)) return false
+        if (isSystemOverlay(eventPackage)) return true
+        if (eventPackage == null || currentTrackedApp == null) return true
+        if (!isTrackedPackage(eventPackage)) return true
+        if (eventPackage != currentTrackedApp) return true
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return true
+        return false
+    }
+
     /** Returns true for a focus event in the debounce window; the caller schedules trailing sync. */
     fun shouldDeferFocusEvent(eventType: Int, nowMs: Long): Boolean {
         if (eventType != AccessibilityEvent.TYPE_VIEW_FOCUSED) return false

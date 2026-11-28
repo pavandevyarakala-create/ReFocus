@@ -58,6 +58,11 @@ import worker, {
   parseQuotaClaimDoc,
   parseManifestDoc,
   fetchSnapshotRecords,
+  isValidBackupId,
+  isValidBackupRequestId,
+  extractAuthoritativeEventTimeMs,
+  isEventStale,
+  resolvePromoMonthlyExpectedAmount,
   getFirestoreBackupStatus,
   parseBackupStatusDoc,
   claimBackupSlotAtomic,
@@ -68,7 +73,15 @@ import worker, {
   pruneHistoricalCommittedBackups,
   cleanupAbandonedUploads,
   reconcileSubscriptionActivation,
-  reconcileSubscriptionCancelled
+  reconcileSubscriptionCancelled,
+  COUPONS,
+  getCouponConfig,
+  validateCouponForUser,
+  recordCouponRedemption,
+  isSameCouponRedemption,
+  processCouponRedemptionOutcome,
+  updateSubscriptionMapRedemptionStatus,
+  reconcilePendingCouponRedemptions
 } from "./src/index.js";
 
 // Helper to create HMAC-SHA256 hex string
@@ -118,15 +131,31 @@ function createMockFirebaseIdToken(uid, projectId = "refocus-504119", expired = 
   return `${unsigned}.${signature}`;
 }
 
-function createMockAppCheckToken(projectNumber = "524118238647", projectId = "refocus-504119", expired = false) {
-  const header = { alg: "RS256", kid: "mock-key-id-123", typ: "JWT" };
+function createMockAppCheckToken(
+  projectNumber = "524118238647",
+  projectId = "refocus-504119",
+  expired = false,
+  customClaims = {},
+  customHeader = {}
+) {
+  const header = { alg: "RS256", kid: "mock-key-id-123", typ: "JWT", ...customHeader };
+  for (const k of Object.keys(customHeader)) {
+    if (customHeader[k] === undefined) {
+      delete header[k];
+    }
+  }
   const nowSec = Math.floor(Date.now() / 1000);
+  const defaultAppId = projectNumber === "555742442250"
+    ? "1:555742442250:android:106fbae6733df0aaf5c0f3"
+    : "1:524118238647:android:1af37f98b1c1b75dce3432";
+
   const payload = {
     iss: `https://firebaseappcheck.googleapis.com/${projectNumber}`,
     aud: [`projects/${projectNumber}`, `projects/${projectId}`],
-    sub: `projects/${projectNumber}`,
+    sub: defaultAppId,
     iat: nowSec - 60,
-    exp: expired ? nowSec - 10 : nowSec + 3600
+    exp: expired ? nowSec - 10 : nowSec + 3600,
+    ...customClaims
   };
 
   const b64Header = Buffer.from(JSON.stringify(header)).toString("base64url");
@@ -165,6 +194,8 @@ const mockEnv = {
   RAZORPAY_KEY_SECRET: "mockSecretKey456",
   RAZORPAY_WEBHOOK_SECRET: "mockWebhookSecret789",
   RAZORPAY_PLAN_ID: "plan_TdtgehXIhzQ8U9",
+  RAZORPAY_PROMOTIONAL_PLAN_ID: "plan_promotional_29",
+  RAZORPAY_PROMOTIONAL_OFFER_ID: "sub_offer_promo_10",
   FIREBASE_SERVICE_ACCOUNT_KEY: mockServiceAccount,
   LEASE_PRIVATE_KEY_PKCS8: mockLeasePrivateKeyPkcs8Base64,
   TRIAL_SECRET_KEY: "mock_trial_secret_key_step5b_secure"
@@ -494,7 +525,7 @@ globalThis.fetch = async (url, options = {}) => {
     return new Response(JSON.stringify({
       id: payId,
       status: status,
-      amount: 7900,
+      amount: 3900,
       currency: "INR",
       created_at: Math.floor(Date.now() / 1000)
     }), { status: 200 });
@@ -532,6 +563,7 @@ async function runTests() {
     } catch (err) {
       console.error(`  ❌ FAIL: ${name}`);
       console.error(err.message || err);
+      console.error(err.stack);
       failedNames.push(name);
       failed++;
     }
@@ -570,7 +602,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({ planId: "plan_monthly" })
     });
@@ -586,7 +619,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -601,7 +635,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         razorpay_order_id: "order_fake_123",
@@ -623,7 +658,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -761,7 +797,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -778,7 +815,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({ planId: "unauthorized_expensive_plan" })
     });
@@ -797,7 +835,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -812,7 +851,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -844,7 +884,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -869,7 +910,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -897,7 +939,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -925,7 +968,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({})
     });
@@ -1606,7 +1650,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1646,7 +1691,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1681,7 +1727,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1785,7 +1832,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1823,7 +1871,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1860,7 +1909,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1895,7 +1945,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1940,7 +1991,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -1996,7 +2048,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -2032,7 +2085,7 @@ async function runTests() {
     mockRazorpayPayments.set(paymentId, {
       id: paymentId,
       status: "captured",
-      amount: 7900,
+      amount: 3900,
       currency: "USD",
       notes: { firebase_uid: uid }
     });
@@ -2043,7 +2096,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -2080,7 +2134,7 @@ async function runTests() {
     mockRazorpayPayments.set(paymentId, {
       id: paymentId,
       status: "captured",
-      amount: 7900,
+      amount: 3900,
       currency: "INR",
       notes: { firebase_uid: uid }
     });
@@ -2091,7 +2145,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({
         subscription_id: subId,
@@ -2117,7 +2172,7 @@ async function runTests() {
     mockRazorpayPayments.set(payIdDaily, {
       id: payIdDaily,
       status: "captured",
-      amount: 7900,
+      amount: 3900,
       currency: "INR",
       notes: { firebase_uid: uidDaily }
     });
@@ -2151,7 +2206,7 @@ async function runTests() {
     mockRazorpayPayments.set(payIdWeekly, {
       id: payIdWeekly,
       status: "captured",
-      amount: 7900,
+      amount: 3900,
       currency: "INR",
       notes: { firebase_uid: uidWeekly }
     });
@@ -2185,7 +2240,7 @@ async function runTests() {
     mockRazorpayPayments.set(payIdYearly, {
       id: payIdYearly,
       status: "captured",
-      amount: 7900,
+      amount: 3900,
       currency: "INR",
       notes: { firebase_uid: uidYearly }
     });
@@ -2223,7 +2278,7 @@ async function runTests() {
     mockRazorpayPayments.set(payId28, {
       id: payId28,
       status: "captured",
-      amount: 7900,
+      amount: 3900,
       currency: "INR",
       notes: { firebase_uid: uid28 }
     });
@@ -2257,7 +2312,7 @@ async function runTests() {
     mockRazorpayPayments.set(payId31, {
       id: payId31,
       status: "captured",
-      amount: 7900,
+      amount: 3900,
       currency: "INR",
       notes: { firebase_uid: uid31 }
     });
@@ -2310,7 +2365,7 @@ async function runTests() {
         payment: {
           entity: {
             id: "pay_wrong_amt",
-            amount: 100, // ₹1 instead of ₹79
+            amount: 100, // ₹1 instead of ₹39
             currency: "INR"
           }
         }
@@ -2334,7 +2389,7 @@ async function runTests() {
         payment: {
           entity: {
             id: "pay_wrong_curr",
-            amount: 7900,
+            amount: 3900,
             currency: "USD"
           }
         }
@@ -2851,7 +2906,7 @@ async function runTests() {
           entity: {
             id: paymentId,
             subscription_id: subId,
-            amount: 7900,
+            amount: 3900,
             currency: "INR"
           }
         }
@@ -3566,7 +3621,7 @@ async function runTests() {
             notes: { firebase_uid: uid }
           }
         },
-        payment: { entity: { id: "pay_i_valid", subscription_id: subId, amount: 7900, currency: "INR" } }
+        payment: { entity: { id: "pay_i_valid", subscription_id: subId, amount: 3900, currency: "INR" } }
       }
     }, "evt_test_i_future_4m");
 
@@ -3708,8 +3763,8 @@ async function runTests() {
     assert.equal(doc.premium.booleanValue, false);
   });
 
-  // Test M: Timestamp 9.999s older (rejected by strict updatedAt ordering)
-  await test("Webhook Test M: Timestamp 9.999s older than updatedAt is strictly rejected", async () => {
+  // Test M: Timestamp 9.999s older than lastEventTimestamp (rejected by strict webhook ordering)
+  await test("Webhook Test M: Timestamp 9.999s older than lastEventTimestamp is strictly rejected (F-002: ordering uses lastEventTimestamp, not updatedAt)", async () => {
     const uid = "user_test_m";
     const subId = "sub_test_m";
     const nowMs = 1700000000000;
@@ -3718,6 +3773,7 @@ async function runTests() {
       subscriptionStatus: { stringValue: "CANCELLED" },
       subscriptionId: { stringValue: subId },
       premium: { booleanValue: false },
+      lastEventTimestamp: { timestampValue: new Date(nowMs).toISOString() },
       updatedAt: { timestampValue: new Date(nowMs).toISOString() }
     });
 
@@ -3730,7 +3786,6 @@ async function runTests() {
           entity: {
             id: subId,
             plan_id: "plan_TdtgehXIhzQ8U9",
-            updated_at: incomingSec,
             current_start: incomingSec,
             current_end: incomingSec + 30 * 86400,
             notes: { firebase_uid: uid }
@@ -3746,7 +3801,7 @@ async function runTests() {
   });
 
   // Test N: Timestamp 10s older (rejected)
-  await test("Webhook Test N: Timestamp 10.000s older than updatedAt is strictly rejected", async () => {
+  await test("Webhook Test N: Timestamp 10.000s older than lastEventTimestamp is strictly rejected (F-002: ordering uses lastEventTimestamp, not updatedAt)", async () => {
     const uid = "user_test_n";
     const subId = "sub_test_n";
     const nowMs = 1700000000000;
@@ -3755,6 +3810,7 @@ async function runTests() {
       subscriptionStatus: { stringValue: "CANCELLED" },
       subscriptionId: { stringValue: subId },
       premium: { booleanValue: false },
+      lastEventTimestamp: { timestampValue: new Date(nowMs).toISOString() },
       updatedAt: { timestampValue: new Date(nowMs).toISOString() }
     });
 
@@ -3767,7 +3823,6 @@ async function runTests() {
           entity: {
             id: subId,
             plan_id: "plan_TdtgehXIhzQ8U9",
-            updated_at: incomingSec,
             current_start: incomingSec,
             current_end: incomingSec + 30 * 86400,
             notes: { firebase_uid: uid }
@@ -3783,7 +3838,7 @@ async function runTests() {
   });
 
   // Test O: Timestamp 10.001s older (rejected)
-  await test("Webhook Test O: Timestamp 10.001s older than updatedAt is strictly rejected", async () => {
+  await test("Webhook Test O: Timestamp 10.001s older than lastEventTimestamp is strictly rejected (F-002: ordering uses lastEventTimestamp, not updatedAt)", async () => {
     const uid = "user_test_o";
     const subId = "sub_test_o";
     const nowMs = 1700000000000;
@@ -3792,6 +3847,7 @@ async function runTests() {
       subscriptionStatus: { stringValue: "CANCELLED" },
       subscriptionId: { stringValue: subId },
       premium: { booleanValue: false },
+      lastEventTimestamp: { timestampValue: new Date(nowMs).toISOString() },
       updatedAt: { timestampValue: new Date(nowMs).toISOString() }
     });
 
@@ -3804,7 +3860,6 @@ async function runTests() {
           entity: {
             id: subId,
             plan_id: "plan_TdtgehXIhzQ8U9",
-            updated_at: incomingSec,
             current_start: incomingSec,
             current_end: incomingSec + 30 * 86400,
             notes: { firebase_uid: uid }
@@ -3942,7 +3997,7 @@ async function runTests() {
             notes: { firebase_uid: uid }
           }
         },
-        payment: { entity: { id: "pay_s_cycle2", subscription_id: subId, amount: 7900, currency: "INR" } }
+        payment: { entity: { id: "pay_s_cycle2", subscription_id: subId, amount: 3900, currency: "INR" } }
       }
     }, "evt_test_s_renewal");
 
@@ -4156,6 +4211,8 @@ async function runTests() {
 
     mockFirestore.set(`users/${uid}/subscription/status`, {
       subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_rate_limit_123" },
+      latestPaymentId: { stringValue: "pay_rate_limit_123" },
       planId: { stringValue: "reeltrak_pro_monthly" },
       currentPeriodEnd: { timestampValue: new Date(Date.now() + 86400000).toISOString() },
       premium: { booleanValue: true }
@@ -4193,6 +4250,8 @@ async function runTests() {
       const token = createMockFirebaseIdToken(uid);
       mockFirestore.set(`users/${uid}/subscription/status`, {
         subscriptionStatus: { stringValue: "ACTIVE" },
+        subscriptionId: { stringValue: `sub_rate_limit_ip_${i}` },
+        latestPaymentId: { stringValue: `pay_rate_limit_ip_${i}` },
         planId: { stringValue: "reeltrak_pro_monthly" },
         currentPeriodEnd: { timestampValue: new Date(Date.now() + 86400000).toISOString() },
         premium: { booleanValue: true }
@@ -4275,6 +4334,8 @@ async function runTests() {
     const token = createMockFirebaseIdToken(uid);
     mockFirestore.set(`users/${uid}/subscription/status`, {
       subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_lease_missing_key" },
+      latestPaymentId: { stringValue: "pay_lease_missing_key" },
       planId: { stringValue: "reeltrak_pro_monthly" },
       currentPeriodEnd: { timestampValue: new Date(Date.now() + 86400000).toISOString() },
       premium: { booleanValue: true }
@@ -4299,6 +4360,8 @@ async function runTests() {
     const token = createMockFirebaseIdToken(uid);
     mockFirestore.set(`users/${uid}/subscription/status`, {
       subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_lease_missing_key" },
+      latestPaymentId: { stringValue: "pay_lease_missing_key" },
       planId: { stringValue: "reeltrak_pro_monthly" },
       currentPeriodEnd: { timestampValue: new Date(Date.now() + 86400000).toISOString() },
       premium: { booleanValue: true }
@@ -4324,7 +4387,7 @@ async function runTests() {
   // Trial Entitlement & Registry Hardening Tests
   // -------------------------------------------------------------------------
 
-  await test("Ensure-Subscription: Creates 7-day trial for new account with trial_registry record", async () => {
+  await test("Ensure-Subscription: Initializes status to NONE for new account and does NOT grant free trial", async () => {
     const uid = "user_trial_new_account";
     const token = createMockFirebaseIdToken(uid);
     mockFirestore.delete(`trial_registry/${uid}`);
@@ -4338,21 +4401,21 @@ async function runTests() {
       }
     });
     const res = await worker.fetch(req, mockEnv, {});
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 200);
     const body = await res.json();
-    assert.equal(body.subscriptionStatus, "TRIAL");
-    assert.equal(body.trialActive, true);
-    assert.ok(body.trialEnd > Date.now());
+    assert.equal(body.subscriptionStatus, "NONE");
+    assert.equal(body.trialActive, false);
+    assert.equal(body.premium, false);
 
-    // Verify written to Firestore subscription
+    // Verify written to Firestore subscription as NONE
     const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
     assert.ok(subDoc);
-    assert.equal(subDoc.subscriptionStatus?.stringValue, "TRIAL");
+    assert.equal(subDoc.subscriptionStatus?.stringValue, "NONE");
+    assert.equal(subDoc.premium?.booleanValue, false);
 
-    // Verify recorded in permanent trial_registry
+    // Verify NOT recorded as trial in trial_registry
     const regDoc = mockFirestore.get(`trial_registry/${uid}`);
-    assert.ok(regDoc);
-    assert.equal(regDoc.uid?.stringValue, uid);
+    assert.equal(regDoc, undefined);
   });
 
   await test("Ensure-Subscription: Restores TRIAL status when existing trial_registry record has future trialEnd and status doc is missing", async () => {
@@ -4459,13 +4522,13 @@ async function runTests() {
     assert.equal(subDoc.trialEnd?.timestampValue, pastTrialEnd);
   });
 
-  await test("Subscription Lease: Issues valid TRIAL lease and auto-reconciles when status was EXPIRED with future trialEnd", async () => {
+  await test("Subscription Lease: Rejects with 403 when status is EXPIRED even with future trialEnd (Phase 1.2 status-first)", async () => {
     const uid = "user_lease_trial_reconcile";
     const token = createMockFirebaseIdToken(uid);
     const futureTrialEnd = new Date(Date.now() + 4 * 86400000).toISOString();
 
     mockFirestore.set(`users/${uid}/subscription/status`, {
-      subscriptionStatus: { stringValue: "EXPIRED" }, // Erroneous status
+      subscriptionStatus: { stringValue: "EXPIRED" },
       trialEnd: { timestampValue: futureTrialEnd },
       premium: { booleanValue: false }
     });
@@ -4478,15 +4541,13 @@ async function runTests() {
       }
     });
     const res = await worker.fetch(req, mockEnv, {});
-    assert.equal(res.status, 200);
+    assert.equal(res.status, 403);
     const body = await res.json();
-    assert.equal(body.uid, uid);
-    assert.equal(body.accessMode, "TRIAL");
-    assert.ok(body.signature);
+    assert.equal(body.accessMode, null);
 
-    // Verify auto-reconciled in Firestore to TRIAL
+    // Verify NOT mutated to TRIAL in Firestore
     const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
-    assert.equal(subDoc.subscriptionStatus?.stringValue, "TRIAL");
+    assert.equal(subDoc.subscriptionStatus?.stringValue, "EXPIRED");
   });
 
   await test("Subscription Lease: Fails closed with 403 when trialEnd is in the past and no paid subscription", async () => {
@@ -4521,6 +4582,8 @@ async function runTests() {
 
     mockFirestore.set(`users/${uid}/subscription/status`, {
       subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_lease_30day_123" },
+      latestPaymentId: { stringValue: "pay_lease_30day_123" },
       planId: { stringValue: "reeltrak_pro_monthly" },
       currentPeriodEnd: { timestampValue: futurePeriodEndDate },
       premium: { booleanValue: true }
@@ -4580,6 +4643,8 @@ async function runTests() {
 
     mockFirestore.set(`users/${uid}/subscription/status`, {
       subscriptionStatus: { stringValue: "CANCELLED" },
+      subscriptionId: { stringValue: "sub_lease_cancelled_123" },
+      latestPaymentId: { stringValue: "pay_lease_cancelled_123" },
       cancelAtPeriodEnd: { booleanValue: true },
       planId: { stringValue: "reeltrak_pro_monthly" },
       currentPeriodEnd: { timestampValue: futurePeriodEndDate },
@@ -5933,7 +5998,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({ subscription_id: subId })
     });
@@ -5977,7 +6043,8 @@ async function runTests() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
       },
       body: JSON.stringify({ subscription_id: subId })
     });
@@ -7359,6 +7426,522 @@ async function runTests() {
   });
 
   // =========================================================================
+  // Phase 3.2: Comprehensive App Check JWT Hardening & Boundary Tests
+  // =========================================================================
+
+  await test("App Check Hardening: Valid staging token accepted in staging environment", async () => {
+    const uid = "user_appcheck_staging_valid";
+    const token = createMockFirebaseIdToken(uid, "refocusstaging");
+    const stagingToken = createMockAppCheckToken("555742442250", "refocusstaging", false);
+    const stagingEnv = {
+      ...mockEnv,
+      ENVIRONMENT: "staging",
+      FIREBASE_PROJECT_ID: "refocusstaging",
+      FIREBASE_PROJECT_NUMBER: "555742442250",
+      APP_CHECK_ENFORCEMENT_MODE: "enforced"
+    };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": stagingToken
+      }
+    });
+
+    const res = await worker.fetch(req, stagingEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accountStatus, "ACTIVE");
+  });
+
+  await test("App Check Hardening: Cross-Environment Isolation - Production token rejected in staging", async () => {
+    const uid = "user_appcheck_prod_in_staging";
+    const token = createMockFirebaseIdToken(uid, "refocusstaging");
+    const prodAppCheckToken = createMockAppCheckToken("524118238647", "refocus-504119", false);
+    const stagingEnv = {
+      ...mockEnv,
+      ENVIRONMENT: "staging",
+      FIREBASE_PROJECT_ID: "refocusstaging",
+      FIREBASE_PROJECT_NUMBER: "555742442250",
+      APP_CHECK_ENFORCEMENT_MODE: "enforced"
+    };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": prodAppCheckToken
+      }
+    });
+
+    const res = await worker.fetch(req, stagingEnv, {});
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error, /AppCheckUnauthorized/);
+  });
+
+  await test("App Check Hardening: Cross-Environment Isolation - Staging token rejected in production", async () => {
+    const uid = "user_appcheck_staging_in_prod";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119");
+    const stagingAppCheckToken = createMockAppCheckToken("555742442250", "refocusstaging", false);
+    const prodEnv = {
+      ...mockEnv,
+      ENVIRONMENT: "production",
+      FIREBASE_PROJECT_ID: "refocus-504119",
+      FIREBASE_PROJECT_NUMBER: "524118238647",
+      APP_CHECK_ENFORCEMENT_MODE: "enforced"
+    };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": stagingAppCheckToken
+      }
+    });
+
+    const res = await worker.fetch(req, prodEnv, {});
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error, /AppCheckUnauthorized/);
+  });
+
+  await test("App Check Hardening: Token with missing exp claim is rejected", async () => {
+    const uid = "user_appcheck_missing_exp";
+    const token = createMockFirebaseIdToken(uid);
+    const tokenWithoutExp = createMockAppCheckToken("524118238647", "refocus-504119", false, { exp: undefined });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": tokenWithoutExp
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Token with future iat is rejected", async () => {
+    const uid = "user_appcheck_future_iat";
+    const token = createMockFirebaseIdToken(uid);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const futureIatToken = createMockAppCheckToken("524118238647", "refocus-504119", false, { iat: nowSec + 600 });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": futureIatToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Token with future nbf is rejected", async () => {
+    const uid = "user_appcheck_future_nbf";
+    const token = createMockFirebaseIdToken(uid);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const futureNbfToken = createMockAppCheckToken("524118238647", "refocus-504119", false, { nbf: nowSec + 600 });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": futureNbfToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Token with missing sub claim is rejected", async () => {
+    const uid = "user_appcheck_missing_sub";
+    const token = createMockFirebaseIdToken(uid);
+    const missingSubToken = createMockAppCheckToken("524118238647", "refocus-504119", false, { sub: "" });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": missingSubToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Token with wrong Firebase App ID sub is rejected", async () => {
+    const uid = "user_appcheck_wrong_appid";
+    const token = createMockFirebaseIdToken(uid);
+    const wrongAppIdToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {
+      sub: "1:524118238647:android:attacker_fake_app_id"
+    });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": wrongAppIdToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Token with wrong issuer is rejected", async () => {
+    const uid = "user_appcheck_wrong_iss";
+    const token = createMockFirebaseIdToken(uid);
+    const wrongIssToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {
+      iss: "https://firebaseappcheck.googleapis.com/999999999999"
+    });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": wrongIssToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Token with wrong audience is rejected", async () => {
+    const uid = "user_appcheck_wrong_aud";
+    const token = createMockFirebaseIdToken(uid);
+    const wrongAudToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {
+      aud: ["projects/other_unrelated_project"]
+    });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": wrongAudToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Unknown key ID rejected when not in refreshed JWKS", async () => {
+    const uid = "user_appcheck_unknown_kid";
+    const token = createMockFirebaseIdToken(uid);
+    const unknownKidToken = createMockAppCheckToken(
+      "524118238647",
+      "refocus-504119",
+      false,
+      {},
+      { kid: "non_existent_kid_999" }
+    );
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": unknownKidToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+  });
+
+  await test("App Check Hardening: Valid JWT with typ JWT is accepted", async () => {
+    const uid = "user_appcheck_valid_typ";
+    const token = createMockFirebaseIdToken(uid);
+    const validTypToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {}, { typ: "JWT" });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": validTypToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accountStatus, "ACTIVE");
+  });
+
+  await test("App Check Hardening: Token with missing typ is rejected", async () => {
+    const uid = "user_appcheck_missing_typ";
+    const token = createMockFirebaseIdToken(uid);
+    const missingTypToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {}, { typ: undefined });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": missingTypToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error, /AppCheckUnauthorized/);
+  });
+
+  await test("App Check Hardening: Token with incorrect typ is rejected", async () => {
+    const uid = "user_appcheck_incorrect_typ";
+    const token = createMockFirebaseIdToken(uid);
+    const incorrectTypToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {}, { typ: "JOSE" });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": incorrectTypToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error, /AppCheckUnauthorized/);
+  });
+
+  await test("App Check Hardening: Token with missing kid is rejected", async () => {
+    const uid = "user_appcheck_missing_kid";
+    const token = createMockFirebaseIdToken(uid);
+    const missingKidToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {}, { kid: undefined });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": missingKidToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error, /AppCheckUnauthorized/);
+  });
+
+  await test("App Check Hardening: Token with empty kid is rejected", async () => {
+    const uid = "user_appcheck_empty_kid";
+    const token = createMockFirebaseIdToken(uid);
+    const emptyKidToken = createMockAppCheckToken("524118238647", "refocus-504119", false, {}, { kid: "" });
+    const enforceEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "enforced" };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.77",
+        "Authorization": `Bearer ${token}`,
+        "X-Firebase-AppCheck": emptyKidToken
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnv, {});
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error, /AppCheckUnauthorized/);
+  });
+
+  // =========================================================================
+  // Phase 3.4.4: App Check Audit Mode Missing/Invalid Token Telemetry Tests
+  // =========================================================================
+
+  await test("Phase 3.4.4 Audit Mode: Missing X-Firebase-AppCheck header logs MISSING_TOKEN warning and allows request to proceed", async () => {
+    const uid = "user_appcheck_missing_log";
+    const token = createMockFirebaseIdToken(uid);
+    const auditEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "audit" };
+
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.join(" "));
+
+    try {
+      const req = new Request("https://refocus.workers.dev/api/account/status", {
+        method: "GET",
+        headers: {
+          "CF-Connecting-IP": "198.51.200.85",
+          "Authorization": `Bearer ${token}`
+          // Missing X-Firebase-AppCheck
+        }
+      });
+
+      const res = await worker.fetch(req, auditEnv, {});
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.accountStatus, "ACTIVE");
+
+      const hasMissingTokenLog = warnings.some(w =>
+        w.includes("[AppCheck Audit] Attestation failed for endpoint: /api/account/status (reason: MISSING_TOKEN)")
+      );
+      assert.ok(hasMissingTokenLog, "Audit mode must log MISSING_TOKEN warning when token header is omitted");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  await test("Phase 3.4.4 Audit Mode: Invalid/tampered token logs structured failure reason and allows request to proceed", async () => {
+    const uid = "user_appcheck_tampered_log";
+    const token = createMockFirebaseIdToken(uid);
+    const auditEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "audit" };
+
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.join(" "));
+
+    try {
+      const req = new Request("https://refocus.workers.dev/api/account/status", {
+        method: "GET",
+        headers: {
+          "CF-Connecting-IP": "198.51.200.86",
+          "Authorization": `Bearer ${token}`,
+          "X-Firebase-AppCheck": "invalid.tampered.token"
+        }
+      });
+
+      const res = await worker.fetch(req, auditEnv, {});
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.accountStatus, "ACTIVE");
+
+      const hasAuditLog = warnings.some(w =>
+        w.includes("[AppCheck Audit] Attestation failed for endpoint: /api/account/status")
+      );
+      assert.ok(hasAuditLog, "Audit mode must log warning when token is invalid");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  await test("Phase 3.4.4 Audit Mode: Valid token proceeds without emitting any AppCheck Audit warning", async () => {
+    const uid = "user_appcheck_valid_log";
+    const token = createMockFirebaseIdToken(uid);
+    const validAppCheck = createMockAppCheckToken("524118238647", "refocus-504119", false);
+    const auditEnv = { ...mockEnv, APP_CHECK_ENFORCEMENT_MODE: "audit" };
+
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.join(" "));
+
+    try {
+      const req = new Request("https://refocus.workers.dev/api/account/status", {
+        method: "GET",
+        headers: {
+          "CF-Connecting-IP": "198.51.200.87",
+          "Authorization": `Bearer ${token}`,
+          "X-Firebase-AppCheck": validAppCheck
+        }
+      });
+
+      const res = await worker.fetch(req, auditEnv, {});
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.accountStatus, "ACTIVE");
+
+      const hasAuditWarning = warnings.some(w => w.includes("[AppCheck Audit]"));
+      assert.strictEqual(hasAuditWarning, false, "Audit mode must NOT log warning when token is valid");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  await test("Phase 3.4.4 Audit Mode: Missing FIREBASE_PROJECT_NUMBER logs distinct configuration warning", async () => {
+    const uid = "user_appcheck_missing_config";
+    const token = createMockFirebaseIdToken(uid);
+    const auditEnvMissingConfig = {
+      ...mockEnv,
+      FIREBASE_PROJECT_NUMBER: undefined,
+      APP_CHECK_ENFORCEMENT_MODE: "audit"
+    };
+
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.join(" "));
+
+    try {
+      const req = new Request("https://refocus.workers.dev/api/account/status", {
+        method: "GET",
+        headers: {
+          "CF-Connecting-IP": "198.51.200.88",
+          "Authorization": `Bearer ${token}`
+        }
+      });
+
+      const res = await worker.fetch(req, auditEnvMissingConfig, {});
+      assert.equal(res.status, 200);
+
+      const hasConfigWarning = warnings.some(w =>
+        w.includes("[AppCheck Audit] Server configuration missing FIREBASE_PROJECT_NUMBER; skipping token verification")
+      );
+      assert.ok(hasConfigWarning, "Audit mode must log distinct configuration warning when project number is missing");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  await test("Phase 3.4.4 Enforce Mode: Missing FIREBASE_PROJECT_NUMBER throws server configuration 401 error", async () => {
+    const uid = "user_appcheck_enforce_missing_config";
+    const token = createMockFirebaseIdToken(uid);
+    const enforceEnvMissingConfig = {
+      ...mockEnv,
+      FIREBASE_PROJECT_NUMBER: undefined,
+      APP_CHECK_ENFORCEMENT_MODE: "enforced"
+    };
+
+    const req = new Request("https://refocus.workers.dev/api/account/status", {
+      method: "GET",
+      headers: {
+        "CF-Connecting-IP": "198.51.200.89",
+        "Authorization": `Bearer ${token}`
+      }
+    });
+
+    const res = await worker.fetch(req, enforceEnvMissingConfig, {});
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error, /Server configuration missing FIREBASE_PROJECT_NUMBER/);
+  });
+
+
+  // =========================================================================
   // Phase E: Rate Limiting & Resource Protection Tests
   // =========================================================================
 
@@ -7717,7 +8300,15 @@ async function runTests() {
     const uid1 = "user_scenario1_orig";
     const uid2 = "user_scenario1_recreated";
 
-    // 1. First account claims trial
+    // Pre-populate legacy expired trial in trial_identities
+    const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
+    const expiredIso = new Date(Date.now() - 86400000).toISOString();
+    mockFirestore.set(`trial_identities/${identityKey}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 8 * 86400000).toISOString() },
+      trialEnd: { timestampValue: expiredIso }
+    });
+
+    // 1. First account calls ensure-subscription
     const token1 = createMockFirebaseIdToken(uid1, "refocus-504119", false, googleSub);
     const req1 = new Request("https://refocus.workers.dev/api/ensure-subscription", {
       method: "POST",
@@ -7727,20 +8318,11 @@ async function runTests() {
       }
     });
     const res1 = await worker.fetch(req1, mockEnv, {});
-    assert.equal(res1.status, 201, "First account should initialize trial with 201");
+    assert.equal(res1.status, 200, "First account should receive 200 with expired legacy trial");
     const data1 = await res1.json();
-    assert.equal(data1.subscriptionStatus, "TRIAL");
-    assert.equal(data1.trialActive, true);
-
-    // Verify trial_identities record exists
-    const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
-    const idDoc = mockFirestore.get(`trial_identities/${identityKey}`);
-    assert.ok(idDoc, "trial_identities entry must exist");
-
-    // Fast-forward trial expiration into past
-    const expiredIso = new Date(Date.now() - 86400000).toISOString();
-    idDoc.trialEnd = { timestampValue: expiredIso };
-    mockFirestore.set(`trial_identities/${identityKey}`, idDoc);
+    assert.equal(data1.subscriptionStatus, "EXPIRED");
+    assert.equal(data1.trialActive, false);
+    assert.equal(data1.trialAlreadyClaimed, true);
 
     // 2. User recreates account with new UID uid2 and calls ensure-subscription
     const token2 = createMockFirebaseIdToken(uid2, "refocus-504119", false, googleSub);
@@ -7769,7 +8351,15 @@ async function runTests() {
     const uidOrig = "user_scenario2_orig";
     const uidRecreated = "user_scenario2_recreated";
 
-    // 1. Original account claims trial
+    // Pre-populate active legacy trial (e.g. 4 days left)
+    const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
+    const originalTrialEndMs = Date.now() + 4 * 86400000;
+    mockFirestore.set(`trial_identities/${identityKey}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 3 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() }
+    });
+
+    // 1. Original account calls ensure-subscription
     const token1 = createMockFirebaseIdToken(uidOrig, "refocus-504119", false, googleSub);
     const req1 = new Request("https://refocus.workers.dev/api/ensure-subscription", {
       method: "POST",
@@ -7779,9 +8369,11 @@ async function runTests() {
       }
     });
     const res1 = await worker.fetch(req1, mockEnv, {});
-    assert.equal(res1.status, 201);
+    assert.equal(res1.status, 200);
     const data1 = await res1.json();
-    const originalTrialEndMs = data1.trialEnd;
+    assert.equal(data1.subscriptionStatus, "TRIAL");
+    assert.equal(data1.trialActive, true);
+    assert.equal(data1.trialEnd, originalTrialEndMs);
 
     // 2. Recreated account signs in with same Google subject while trial is still active (e.g. 4 days left)
     const token2 = createMockFirebaseIdToken(uidRecreated, "refocus-504119", false, googleSub);
@@ -7944,12 +8536,12 @@ async function runTests() {
     }
   });
 
-  await test("Step 5B - Scenario 6: Registry write succeeds but subscription-state write fails, and vice versa", async () => {
+  await test("Step 5B - Scenario 6: Firestore write fails during status initialization, and recovers cleanly on retry", async () => {
     const googleSub = "google_sub_user_scenario_6";
     const uid = "user_scenario6_uid";
     const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
 
-    // Simulate failure writing users/{uid}/subscription/status after trial_identities reservation
+    // Simulate failure writing users/{uid}/subscription/status
     let failSubscriptionWrite = true;
     mockFirestoreFaultInjector = (url, options) => {
       if (failSubscriptionWrite && url.includes(`/users/${uid}/subscription/status`) && options.method === "PATCH") {
@@ -7966,10 +8558,9 @@ async function runTests() {
       const res1 = await worker.fetch(req1, mockEnv, {});
       assert.equal(res1.status, 500, "Should return 500 when subscription write fails");
 
-      // Verify trial_identities WAS reserved
+      // Verify trial_identities was NOT created
       const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
-      const identityRecord = mockFirestore.get(`trial_identities/${identityKey}`);
-      assert.ok(identityRecord, "trial_identities reservation must have been committed");
+      assert.equal(mockFirestore.has(`trial_identities/${identityKey}`), false, "trial_identities must NOT be created");
 
       // Now disable failure and retry request
       failSubscriptionWrite = false;
@@ -7978,10 +8569,10 @@ async function runTests() {
         headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.21" }
       });
       const resRetry = await worker.fetch(reqRetry, mockEnv, {});
-      assert.equal(resRetry.status, 200, "Retry should succeed using the already-reserved trial");
+      assert.equal(resRetry.status, 200, "Retry should succeed initializing NONE");
       const retryData = await resRetry.json();
-      assert.equal(retryData.subscriptionStatus, "TRIAL");
-      assert.equal(retryData.trialAlreadyClaimed, true);
+      assert.equal(retryData.subscriptionStatus, "NONE");
+      assert.equal(retryData.trialActive, false);
     } finally {
       mockFirestoreFaultInjector = null;
     }
@@ -8059,13 +8650,15 @@ async function runTests() {
     });
 
     const res = await worker.fetch(req, mockEnv, {});
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.subscriptionStatus, "NONE");
 
-    // Verify the record was created under the authentic token hash, NOT the spoofed one
+    // Verify neither authentic nor spoofed identity received a trial
     const authenticKey = await computeTrialIdentityHash(authenticGoogleSub, mockEnv.TRIAL_SECRET_KEY);
     const spoofedKey = await computeTrialIdentityHash(spoofedGoogleSub, mockEnv.TRIAL_SECRET_KEY);
 
-    assert.ok(mockFirestore.has(`trial_identities/${authenticKey}`), "Must record under authentic token Google sub");
+    assert.equal(mockFirestore.has(`trial_identities/${authenticKey}`), false, "Must NOT create trial for authentic token");
     assert.equal(mockFirestore.has(`trial_identities/${spoofedKey}`), false, "Must NOT record under spoofed body sub");
   });
 
@@ -8119,7 +8712,7 @@ async function runTests() {
     assert.ok(mockFirestore.has(`trial_identities/${newKey}`), "Trial identity must be re-indexed under new secret");
   });
 
-  await test("Step 5B - Scenario 10: New identity receiving exactly one 7-day trial", async () => {
+  await test("Step 5B - Scenario 10: New identity cannot obtain free trial through ensure-subscription (receives NONE)", async () => {
     const googleSub = "google_sub_user_scenario_10_fresh";
     const uid = "user_scenario10_fresh_uid";
     const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
@@ -8129,25 +8722,20 @@ async function runTests() {
       headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.29" }
     });
     const res = await worker.fetch(req, mockEnv, {});
-    assert.equal(res.status, 201, "Fresh account must receive 201 Created");
+    assert.equal(res.status, 200, "Fresh account must receive 200 OK with NONE");
     const data = await res.json();
-    assert.equal(data.subscriptionStatus, "TRIAL");
-    assert.equal(data.trialActive, true);
+    assert.equal(data.subscriptionStatus, "NONE");
+    assert.equal(data.trialActive, false);
+    assert.equal(data.premium, false);
 
-    const approx7DaysMs = Date.now() + (7 * 86400000);
-    assert.ok(Math.abs(data.trialEnd - approx7DaysMs) < 60000, "trialEnd must be ~7 days in future");
-
-    // Check trial_identities document
+    // Check trial_identities document was NOT created
     const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
-    const idDoc = mockFirestore.get(`trial_identities/${identityKey}`);
-    assert.ok(idDoc, "trial_identities doc must be created");
-    assert.ok(idDoc.claimedAt?.timestampValue);
-    assert.ok(idDoc.trialEnd?.timestampValue);
+    assert.equal(mockFirestore.has(`trial_identities/${identityKey}`), false, "trial_identities doc must NOT be created");
 
-    // Check user subscription doc
+    // Check user subscription doc has NONE
     const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
     assert.ok(subDoc);
-    assert.equal(subDoc.subscriptionStatus?.stringValue, "TRIAL");
+    assert.equal(subDoc.subscriptionStatus?.stringValue, "NONE");
   });
 
   await test("Step 5B - Scenario 11: Legacy UID-only registry entry migration", async () => {
@@ -8188,16 +8776,13 @@ async function runTests() {
     const uid = "user_scenario12_purge_uid";
     const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
 
-    // 1. Claim trial
-    const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.31" }
-    });
-    const res = await worker.fetch(req, mockEnv, {});
-    assert.equal(res.status, 201);
-
+    // 1. Pre-populate legacy trial identity marker
     const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
-    assert.ok(mockFirestore.has(`trial_identities/${identityKey}`));
+    const legacyTrialEndIso = new Date(Date.now() + 5 * 86400000).toISOString();
+    mockFirestore.set(`trial_identities/${identityKey}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 2 * 86400000).toISOString() },
+      trialEnd: { timestampValue: legacyTrialEndIso }
+    });
 
     // 2. Set up user documents to be purged
     mockFirestore.set(`users/${uid}`, { test: { stringValue: "user_root" } });
@@ -8310,16 +8895,17 @@ async function runTests() {
       mockFirestoreFaultInjector = null;
     }
 
-    // 4. Confirmed absence (HTTP 404) allows new trial
+    // 4. Confirmed absence (HTTP 404) allows initialization to NONE
     const reqClean = new Request("https://refocus.workers.dev/api/ensure-subscription", {
       method: "POST",
       headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.43" }
     });
     const resClean = await worker.fetch(reqClean, mockEnv, {});
-    assert.equal(resClean.status, 201, "Confirmed 404 must allow new trial initialization (201 Created)");
+    assert.equal(resClean.status, 200, "Confirmed 404 must initialize NONE (200 OK)");
     const dataClean = await resClean.json();
-    assert.equal(dataClean.trialActive, true);
-    assert.equal(mockFirestore.has(`trial_identities/${identityKey}`), true);
+    assert.equal(dataClean.subscriptionStatus, "NONE");
+    assert.equal(dataClean.trialActive, false);
+    assert.equal(mockFirestore.has(`trial_identities/${identityKey}`), false, "Must NOT create trial_identities for new user");
   });
 
   await test("Step 5F - Scenario 2: subscription/status fails closed on 5xx, network error, and malformed JSON during legacy migration", async () => {
@@ -8894,47 +9480,23 @@ async function runTests() {
     const identityKeyOld = await computeTrialIdentityHash(googleSub, key1);
     const identityKeyNew = await computeTrialIdentityHash(googleSub, key2);
 
-    // Initial state: empty Firestore (clean slate)
-    mockFirestore.delete(`trial_identities/${identityKeyOld}`);
-    mockFirestore.delete(`trial_identities/${identityKeyNew}`);
-    mockFirestore.delete(`trial_registry/${uid}`);
-    mockFirestore.delete(`users/${uid}/subscription/status`);
-
-    const oldWorkerEnv = {
-      ...mockEnv,
-      TRIAL_SECRET_KEY: key1,
-      TRIAL_PREVIOUS_SECRET_KEY: null
-    };
+    // Pre-populate dual legacy reservations under K1 and K2
+    const oldEndIso = new Date(Date.now() + 3 * 86400000).toISOString();
+    const newEndIso = new Date(Date.now() + 5 * 86400000).toISOString();
+    mockFirestore.set(`trial_identities/${identityKeyOld}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 4 * 86400000).toISOString() },
+      trialEnd: { timestampValue: oldEndIso }
+    });
+    mockFirestore.set(`trial_identities/${identityKeyNew}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 2 * 86400000).toISOString() },
+      trialEnd: { timestampValue: newEndIso }
+    });
 
     const newWorkerEnv = {
       ...mockEnv,
       TRIAL_SECRET_KEY: key2,
       TRIAL_PREVIOUS_SECRET_KEY: key1
     };
-
-    const reqOld = new Request("https://refocus.workers.dev/api/ensure-subscription", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.111" }
-    });
-    const reqNew = new Request("https://refocus.workers.dev/api/ensure-subscription", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.112" }
-    });
-
-    // Fire concurrent first-time requests from separate environments
-    const [resOld, resNew] = await Promise.all([
-      worker.fetch(reqOld, oldWorkerEnv, {}),
-      worker.fetch(reqNew, newWorkerEnv, {})
-    ]);
-
-    assert.ok(resOld.status === 200 || resOld.status === 201, "Old worker request must succeed");
-    assert.ok(resNew.status === 200 || resNew.status === 201, "New worker request must succeed");
-
-    // Both documents were created in shared Firestore because document paths differ
-    const docOld = mockFirestore.get(`trial_identities/${identityKeyOld}`);
-    const docNew = mockFirestore.get(`trial_identities/${identityKeyNew}`);
-    assert.ok(docOld, "trial_identities record under K1 must be created");
-    assert.ok(docNew, "trial_identities record under K2 must be created");
 
     // Follow-up request to newWorkerEnv reconciles both records to earlier expiration
     const reqReconcile = new Request("https://refocus.workers.dev/api/ensure-subscription", {
@@ -8947,7 +9509,7 @@ async function runTests() {
     assert.equal(dataReconcile.trialAlreadyClaimed, true);
 
     const reconciledDoc = mockFirestore.get(`trial_identities/${identityKeyNew}`);
-    const oldEndMs = getTimestampMs(docOld.trialEnd);
+    const oldEndMs = getTimestampMs({ timestampValue: oldEndIso });
     const reconciledEndMs = getTimestampMs(reconciledDoc.trialEnd);
     assert.ok(reconciledEndMs <= oldEndMs, "Reconciled expiration must be less than or equal to original K1 expiration");
   });
@@ -8962,33 +9524,21 @@ async function runTests() {
     const identityKeyOld = await computeTrialIdentityHash(googleSub, key1);
     const identityKeyNew = await computeTrialIdentityHash(googleSub, key2);
 
-    mockFirestore.delete(`trial_identities/${identityKeyOld}`);
+    // Pre-populate K1 legacy trial
+    const originalTrialEndMs = Date.now() + 4 * 86400000;
+    mockFirestore.set(`trial_identities/${identityKeyOld}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 3 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() }
+    });
     mockFirestore.delete(`trial_identities/${identityKeyNew}`);
-    mockFirestore.delete(`trial_registry/${uid}`);
-    mockFirestore.delete(`users/${uid}/subscription/status`);
 
-    const oldWorkerEnv = {
-      ...mockEnv,
-      TRIAL_SECRET_KEY: key1,
-      TRIAL_PREVIOUS_SECRET_KEY: null
-    };
     const newWorkerEnv = {
       ...mockEnv,
       TRIAL_SECRET_KEY: key2,
       TRIAL_PREVIOUS_SECRET_KEY: key1
     };
 
-    // 1. Old Worker completes first
-    const reqOld = new Request("https://refocus.workers.dev/api/ensure-subscription", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.121" }
-    });
-    const resOld = await worker.fetch(reqOld, oldWorkerEnv, {});
-    assert.equal(resOld.status, 201, "First request to old worker must create trial (201)");
-    const dataOld = await resOld.json();
-    const originalTrialEndMs = dataOld.trialEnd;
-
-    // 2. New Worker request arrives subsequently
+    // New Worker request arrives subsequently
     const reqNew = new Request("https://refocus.workers.dev/api/ensure-subscription", {
       method: "POST",
       headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.122" }
@@ -9015,33 +9565,26 @@ async function runTests() {
     const identityKeyOld = await computeTrialIdentityHash(googleSub, key1);
     const identityKeyNew = await computeTrialIdentityHash(googleSub, key2);
 
+    const originalTrialEndMs = Date.now() + 5 * 86400000;
+    mockFirestore.set(`trial_identities/${identityKeyNew}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 2 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() }
+    });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "TRIAL" },
+      trialStart: { timestampValue: new Date(Date.now() - 2 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() },
+      premium: { booleanValue: false }
+    });
     mockFirestore.delete(`trial_identities/${identityKeyOld}`);
-    mockFirestore.delete(`trial_identities/${identityKeyNew}`);
-    mockFirestore.delete(`trial_registry/${uid}`);
-    mockFirestore.delete(`users/${uid}/subscription/status`);
 
     const oldWorkerEnv = {
       ...mockEnv,
       TRIAL_SECRET_KEY: key1,
       TRIAL_PREVIOUS_SECRET_KEY: null
     };
-    const newWorkerEnv = {
-      ...mockEnv,
-      TRIAL_SECRET_KEY: key2,
-      TRIAL_PREVIOUS_SECRET_KEY: key1
-    };
 
-    // 1. New Worker completes first
-    const reqNew = new Request("https://refocus.workers.dev/api/ensure-subscription", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.123" }
-    });
-    const resNew = await worker.fetch(reqNew, newWorkerEnv, {});
-    assert.equal(resNew.status, 201, "First request to new worker must create trial (201)");
-    const dataNew = await resNew.json();
-    const originalTrialEndMs = dataNew.trialEnd;
-
-    // 2. Old Worker request arrives for the same UID
+    // Old Worker request arrives for the same UID
     const reqOld = new Request("https://refocus.workers.dev/api/ensure-subscription", {
       method: "POST",
       headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.124" }
@@ -9068,33 +9611,20 @@ async function runTests() {
     const identityKeyOld = await computeTrialIdentityHash(googleSub, key1);
     const identityKeyNew = await computeTrialIdentityHash(googleSub, key2);
 
-    mockFirestore.delete(`trial_identities/${identityKeyOld}`);
+    const originalTrialEndMs = Date.now() + 4 * 86400000;
+    mockFirestore.set(`trial_identities/${identityKeyOld}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 3 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() }
+    });
     mockFirestore.delete(`trial_identities/${identityKeyNew}`);
-    mockFirestore.delete(`trial_registry/${uid}`);
-    mockFirestore.delete(`users/${uid}/subscription/status`);
 
-    const oldWorkerEnv = {
-      ...mockEnv,
-      TRIAL_SECRET_KEY: key1,
-      TRIAL_PREVIOUS_SECRET_KEY: null
-    };
     const newWorkerEnv = {
       ...mockEnv,
       TRIAL_SECRET_KEY: key2,
       TRIAL_PREVIOUS_SECRET_KEY: key1
     };
 
-    // 1. Initial reservation on Old Worker succeeds
-    const reqOld = new Request("https://refocus.workers.dev/api/ensure-subscription", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.131" }
-    });
-    const resOld = await worker.fetch(reqOld, oldWorkerEnv, {});
-    assert.equal(resOld.status, 201);
-    const dataOld = await resOld.json();
-    const originalTrialEndMs = dataOld.trialEnd;
-
-    // Simulate lost response: Client retries against New Worker node (newWorkerEnv)
+    // Client retries against New Worker node (newWorkerEnv)
     const reqRetry = new Request("https://refocus.workers.dev/api/ensure-subscription", {
       method: "POST",
       headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.132" }
@@ -9118,7 +9648,11 @@ async function runTests() {
     const key2 = "new_secret_key_step5i_4_2222222222222222";
     const identityKeyNew = await computeTrialIdentityHash(googleSub, key2);
 
-    mockFirestore.delete(`trial_identities/${identityKeyNew}`);
+    const originalTrialEndMs = Date.now() + 5 * 86400000;
+    mockFirestore.set(`trial_identities/${identityKeyNew}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 2 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() }
+    });
     mockFirestore.delete(`trial_registry/${uid}`);
     mockFirestore.delete(`users/${uid}/subscription/status`);
 
@@ -9146,11 +9680,6 @@ async function runTests() {
     } finally {
       mockFirestoreFaultInjector = null;
     }
-
-    // Verify identityKey was reserved despite subscription status write failure
-    const reservedDoc = mockFirestore.get(`trial_identities/${identityKeyNew}`);
-    assert.ok(reservedDoc, "Identity document must have been created atomically");
-    const originalTrialEndMs = getTimestampMs(reservedDoc.trialEnd);
 
     // 2. Retry recovers cleanly using existing identity reservation
     const reqRetry = new Request("https://refocus.workers.dev/api/ensure-subscription", {
@@ -11167,7 +11696,8 @@ async function runTests() {
     assert.equal(body.status, "CREATED");
     assert.equal(body.subscriptionId, subId);
     assert.ok(body.keyId);
-    assert.equal(body.amount, 7900);
+    assert.equal(body.amount, 200);
+    assert.equal(body.isIntroductory, true);
     assert.equal(body.currency, "INR");
     assert.equal(mockFirestore.get(`users/${uid}/subscription/status`), undefined);
   });
@@ -12396,7 +12926,7 @@ async function runTests() {
           payment: {
             entity: {
               id: "pay_del004_123",
-              amount: 7900,
+              amount: 3900,
               currency: "INR",
               status: "captured",
               notes: { firebase_uid: uid }
@@ -12460,7 +12990,7 @@ async function runTests() {
         payment: {
           entity: {
             id: "pay_del004_pending_1",
-            amount: 7900,
+            amount: 3900,
             currency: "INR",
             status: "captured",
             notes: { firebase_uid: uid }
@@ -12928,30 +13458,37 @@ async function runTests() {
     assert.equal(doc.subscriptionId.stringValue, oldSubId);
   });
 
-  await test("SEC-SUB-008: isEventStale checks Firestore updateTime metadata when updatedAt field is missing", async () => {
+  await test("SEC-SUB-008 (F-002/F-006 contract): server write time (updateTime/updatedAt) no longer blocks an authoritative reconcile; it is persisted", async () => {
     const uid = "user_stale_update_time_guard";
     const subId = "sub_update_time_888";
-    const commitTimeIso = "2026-10-15T12:00:00Z";
-    const commitTimeMs = new Date(commitTimeIso).getTime();
+    const commitTimeIso = new Date(Date.now() - 60 * 1000).toISOString();
 
-    // Document in mockFirestore has updateTime metadata from Firestore REST GET, but no explicit updatedAt field
+    // Document has Firestore updateTime metadata (a server write) but no
+    // lastEventTimestamp. Previously any reconcile "older" than this server
+    // write was dropped, so server-initiated reconciles never persisted.
     mockFirestore.set(`users/${uid}/subscription/status`, {
-      subscriptionStatus: { stringValue: "ACTIVE" },
-      subscriptionId: { stringValue: subId }
+      subscriptionStatus: { stringValue: "EXPIRED" },
+      subscriptionId: { stringValue: subId },
+      premium: { booleanValue: false }
     });
     mockDocUpdateTimes.set(`users/${uid}/subscription/status`, commitTimeIso);
 
-    // An incoming event generated before commitTime must be rejected as stale
-    const isStaleBefore = await reconcileSubscriptionActivation(uid, {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const result = await reconcileSubscriptionActivation(uid, {
       id: subId,
       plan_id: "plan_TdtgehXIhzQ8U9",
-      updated_at: Math.floor((commitTimeMs - 10000) / 1000), // 10 seconds before commitTime
-      current_start: Math.floor(Date.now() / 1000),
-      current_end: Math.floor(Date.now() / 1000) + 30 * 86400
-    }, mockEnv, "evt_stale_before_commit");
+      current_start: nowSec,
+      current_end: nowSec + 30 * 86400,
+      paid_count: 2
+    }, mockEnv);
 
-    // The webhook handler drops it as stale
-    assert.equal(isStaleBefore.message, "Ignored stale or out-of-order webhook event.");
+    assert.equal(result.success, true);
+    assert.equal(result.status, "ACTIVE");
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE", "Authoritative reconcile must be persisted");
+    assert.equal(doc.premium.booleanValue, true);
+    assert.ok(doc.lastServerReconcileAt?.timestampValue, "Server reconcile must be recorded");
+    assert.ok(doc.lastEventTimestamp?.timestampValue, "Server reconcile records its fetch time for ordering");
   });
 
   await test("SEC-SUB-009: POST /api/ensure-subscription does not revert to TRIAL during Razorpay outage even if trial is technically active", async () => {
@@ -13558,6 +14095,4474 @@ async function runTests() {
     });
     const timeRes = await worker.fetch(timeReq, strictEnvMissingBinding, {});
     assert.equal(timeRes.status, 200, "Time sync probe can gracefully degrade");
+  });
+
+  // -------------------------------------------------------------------------
+  // 17. Coupon Validation & Promotional Pricing Tests
+  // -------------------------------------------------------------------------
+  await test("Coupon: POST /api/coupon/validate validates active coupon with introductory price of 1900 paise", async () => {
+    const uid = "user_coupon_valid_test";
+    const token = createMockFirebaseIdToken(uid);
+    const envWithCoupon = {
+      ...mockEnv,
+      COUPON_CONFIG_JSON: JSON.stringify({
+        PROMO19: {
+          code: "PROMO19",
+          discountPaise: 2000,
+          discountCycles: 3,
+          introductoryAmountPaise: 1900,
+          standardAmountPaise: 3900,
+          active: true
+        }
+      })
+    };
+
+    const req = new Request("https://refocus.workers.dev/api/coupon/validate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
+      },
+      body: JSON.stringify({ couponCode: "PROMO19" })
+    });
+
+    const res = await worker.fetch(req, envWithCoupon, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.valid, true);
+    assert.equal(body.couponCode, "PROMO19");
+    assert.equal(body.introductoryAmountPaise, 1900);
+    assert.equal(body.standardAmountPaise, 3900);
+    assert.equal(body.discountCycles, 3);
+  });
+
+  await test("Coupon: POST /api/coupon/validate rejects inactive or invalid coupon", async () => {
+    const uid = "user_coupon_invalid_test";
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/coupon/validate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
+      },
+      body: JSON.stringify({ couponCode: "NONEXISTENT_COUPON" })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    const body = await res.json();
+    console.log("NONEXISTENT_COUPON test response body:", body);
+    assert.equal(res.status, 200);
+    assert.equal(body.valid, false);
+    assert.equal(body.code, "INVALID_COUPON");
+  });
+
+  await test("Coupon: POST /api/create-subscription applies valid coupon, setting amount to 1900 paise and attaching coupon_code note", async () => {
+    const uid = "user_coupon_create_sub_test";
+    const token = createMockFirebaseIdToken(uid);
+    const envWithCoupon = {
+      ...mockEnv,
+      COUPON_CONFIG_JSON: JSON.stringify({
+        PROMO19: {
+          code: "PROMO19",
+          discountPaise: 2000,
+          discountCycles: 3,
+          introductoryAmountPaise: 1900,
+          standardAmountPaise: 3900,
+          active: true
+        }
+      })
+    };
+
+    const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
+      },
+      body: JSON.stringify({ couponCode: "PROMO19" })
+    });
+
+    const res = await worker.fetch(req, envWithCoupon, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.amount, 200);
+    assert.equal(body.isIntroductory, true);
+    assert.equal(body.couponApplied, true);
+    assert.equal(body.couponCode, "PROMO19");
+    assert.ok(body.subscriptionId);
+
+    // Verify subscription_map stored the couponCode
+    const mapDoc = mockFirestore.get(`subscription_map/${body.subscriptionId}`);
+    assert.equal(mapDoc.couponCode.stringValue, "PROMO19");
+  });
+
+  await test("Coupon: POST /api/verify-subscription accepts 1900 paise for promotional subscription and records redemption", async () => {
+    const uid = "user_coupon_verify_test";
+    const subId = "sub_coupon_verify_123";
+    const paymentId = "pay_coupon_verify_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "authenticated",
+      plan_id: mockEnv.RAZORPAY_PLAN_ID,
+      notes: { firebase_uid: uid, coupon_code: "PROMO19" },
+      current_start: nowSec,
+      current_end: nowSec + 30 * 86400
+    });
+
+    mockRazorpayPayments.set(paymentId, {
+      id: paymentId,
+      status: "captured",
+      amount: 1900, // ₹19 promotional price
+      currency: "INR",
+      notes: { firebase_uid: uid, coupon_code: "PROMO19" }
+    });
+
+    const signature = computeHmacHex(`${paymentId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: paymentId,
+        signature: signature
+      })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.status, "ACTIVE");
+
+    // Verify coupon redemption was recorded for this user
+    const redemptionDoc = mockFirestore.get(`users/${uid}/coupon_redemptions/PROMO19`);
+    assert.ok(redemptionDoc, "Coupon redemption must be persisted in users/{uid}/coupon_redemptions");
+    assert.equal(redemptionDoc.subscriptionId.stringValue, subId);
+    assert.equal(redemptionDoc.paymentId.stringValue, paymentId);
+  });
+
+  // -------------------------------------------------------------------------
+  // Enhanced Centralized COUPONS Registry & Atomic Concurrency Test Suite
+  // -------------------------------------------------------------------------
+
+  await test("Coupon Registry: In-memory COUPONS registry resolves PROMO19 and PROMOYEAR without env overrides", async () => {
+    assert.ok(COUPONS.PROMO19, "PROMO19 must exist in COUPONS registry");
+    assert.ok(COUPONS.PROMOYEAR, "PROMOYEAR must exist in COUPONS registry");
+    assert.equal(COUPONS.PROMO19.discountCycles, 3);
+    assert.equal(COUPONS.PROMO19.discountPaise, 2000);
+    assert.equal(COUPONS.PROMO19.introAmountPaise, 1900);
+    assert.equal(COUPONS.PROMO19.renewalAmountPaise, 2900);
+    assert.equal(COUPONS.PROMO19.yearlyIntroAmountPaise, 24900);
+    assert.equal(COUPONS.PROMO19.perUserLimit, 1);
+
+    const config19 = await getCouponConfig("promo19", mockEnv);
+    assert.ok(config19);
+    assert.equal(config19.code, "PROMO19");
+    assert.equal(config19.introAmountPaise, 1900);
+
+    const configYear = await getCouponConfig("promoyear", mockEnv);
+    assert.ok(configYear);
+    assert.equal(configYear.code, "PROMOYEAR");
+    assert.equal(configYear.yearlyIntroAmountPaise, 24900);
+  });
+
+  await test("Coupon Validation: Invalid formats (too short, special chars) are rejected", async () => {
+    const val1 = await validateCouponForUser("", "uid_1", mockEnv);
+    assert.equal(val1.valid, false);
+    assert.equal(val1.code, "EMPTY_COUPON");
+
+    const val2 = await validateCouponForUser("A!", "uid_1", mockEnv);
+    assert.equal(val2.valid, false);
+    assert.equal(val2.code, "INVALID_FORMAT");
+
+    const val3 = await validateCouponForUser("TOO_LONG_COUPON_CODE_THAT_EXCEEDS_MAX_LENGTH_ALLOWED", "uid_1", mockEnv);
+    assert.equal(val3.valid, false);
+    assert.equal(val3.code, "INVALID_FORMAT");
+  });
+
+  await test("Coupon Validation: Inactive and Expired coupons are rejected", async () => {
+    const testEnv = {
+      ...mockEnv,
+      ENVIRONMENT: "test",
+      COUPON_CONFIG_JSON: JSON.stringify({
+        INACTIVE_CODE: { code: "INACTIVE_CODE", active: false },
+        EXPIRED_CODE: { code: "EXPIRED_CODE", active: true, expiresAt: "2020-01-01T00:00:00Z" }
+      })
+    };
+
+    const valInactive = await validateCouponForUser("INACTIVE_CODE", "uid_1", testEnv);
+    assert.equal(valInactive.valid, false);
+    assert.equal(valInactive.code, "INVALID_COUPON");
+
+    const valExpired = await validateCouponForUser("EXPIRED_CODE", "uid_1", testEnv);
+    assert.equal(valExpired.valid, false);
+    assert.equal(valExpired.code, "COUPON_EXPIRED");
+  });
+
+  await test("Coupon Validation: Production environment ignores COUPON_CONFIG_JSON bypass", async () => {
+    const prodEnv = {
+      ...mockEnv,
+      ENVIRONMENT: "production",
+      COUPON_CONFIG_JSON: JSON.stringify({
+        HACKED_COUPON: { code: "HACKED_COUPON", active: true, introAmountPaise: 100 }
+      })
+    };
+
+    const config = await getCouponConfig("HACKED_COUPON", prodEnv);
+    assert.equal(config, null, "Production environment must NOT load unverified coupons from COUPON_CONFIG_JSON");
+  });
+
+  await test("Coupon Redemption: Per-user redemption limit (1 per user) is strictly enforced", async () => {
+    const uid = "user_per_user_limit_test";
+    const testCode = "PROMO19";
+
+    // Clear any previous state
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${testCode}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${testCode}`);
+
+    // Initial validation should be valid
+    const val1 = await validateCouponForUser(testCode, uid, mockEnv);
+    assert.equal(val1.valid, true);
+
+    // Perform redemption
+    const redeemResult = await recordCouponRedemption(uid, testCode, "sub_user_limit_1", "pay_user_limit_1", mockEnv);
+    assert.equal(redeemResult.success, true);
+    assert.equal(redeemResult.redeemed, true);
+
+    // Verify configured discountCycles and discountPaise are written to user doc
+    const userDoc = mockFirestore.get(`users/${uid}/coupon_redemptions/${testCode}`);
+    assert.ok(userDoc);
+    assert.equal(userDoc.discountCycles.integerValue, "3");
+    assert.equal(userDoc.discountPaise.integerValue, "2000");
+
+    // Subsequent validation for same user must be rejected with COUPON_ALREADY_REDEEMED
+    const val2 = await validateCouponForUser(testCode, uid, mockEnv);
+    assert.equal(val2.valid, false);
+    assert.equal(val2.code, "COUPON_ALREADY_REDEEMED");
+
+    // Another user can still validate
+    const valOther = await validateCouponForUser(testCode, "other_user_uid", mockEnv);
+    assert.equal(valOther.valid, true);
+  });
+
+  await test("Coupon Redemption: Simultaneous webhook and client verification for the same payment is idempotent", async () => {
+    const uid = "user_simul_idempotent_test";
+    const subId = "sub_simul_123";
+    const payId = "pay_simul_123";
+    const testCode = "PROMOYEAR";
+
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${testCode}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${testCode}`);
+    const usageKey = `coupon_usage/${testCode}`;
+    const initialUsage = mockFirestore.get(usageKey);
+    const initialCount = initialUsage?.totalRedemptions?.integerValue ? parseInt(initialUsage.totalRedemptions.integerValue, 10) : 0;
+
+    // Both fire simultaneously
+    const [res1, res2] = await Promise.all([
+      recordCouponRedemption(uid, testCode, subId, payId, mockEnv),
+      recordCouponRedemption(uid, testCode, subId, payId, mockEnv)
+    ]);
+
+    // One must report redeemed: true, the other alreadyRedeemed: true, and both succeed
+    assert.equal(res1.success, true);
+    assert.equal(res2.success, true);
+    const hasRedeemed = res1.redeemed || res2.redeemed;
+    const hasAlreadyRedeemed = res1.alreadyRedeemed || res2.alreadyRedeemed;
+    assert.ok(hasRedeemed, "One call must perform the atomic redemption");
+    assert.ok(hasAlreadyRedeemed, "The concurrent call must detect alreadyRedeemed");
+
+    // Total redemptions must have incremented by EXACTLY 1
+    const finalUsage = mockFirestore.get(usageKey);
+    const finalCount = parseInt(finalUsage.totalRedemptions.integerValue, 10);
+    assert.equal(finalCount, initialCount + 1, "Global counter must only increment once despite duplicate calls");
+  });
+
+  await test("Coupon Redemption: Two concurrent users competing for final available redemption (maxRedemptions) enforce limit", async () => {
+    const limitedCode = "LIMITED_SLOT_COUPON";
+    const testEnv = {
+      ...mockEnv,
+      ENVIRONMENT: "test",
+      COUPON_CONFIG_JSON: JSON.stringify({
+        [limitedCode]: {
+          code: limitedCode,
+          active: true,
+          maxRedemptions: 1, // Only 1 spot total!
+          discountPaise: 2000,
+          discountCycles: 3
+        }
+      })
+    };
+
+    const usageKey = `coupon_usage/${limitedCode}`;
+    mockFirestore.delete(usageKey);
+    mockDocUpdateTimes.delete(usageKey);
+
+    const userA = "user_competing_A";
+    const userB = "user_competing_B";
+    mockFirestore.delete(`users/${userA}/coupon_redemptions/${limitedCode}`);
+    mockDocUpdateTimes.delete(`users/${userA}/coupon_redemptions/${limitedCode}`);
+    mockFirestore.delete(`users/${userB}/coupon_redemptions/${limitedCode}`);
+    mockDocUpdateTimes.delete(`users/${userB}/coupon_redemptions/${limitedCode}`);
+
+    // Both users try to claim the 1 available slot concurrently
+    const [resA, resB] = await Promise.all([
+      recordCouponRedemption(userA, limitedCode, "sub_A", "pay_A", testEnv),
+      recordCouponRedemption(userB, limitedCode, "sub_B", "pay_B", testEnv)
+    ]);
+
+    // Exactly one user must succeed, and the other must fail with MAX_REDEMPTIONS_REACHED
+    const successCount = (resA.success ? 1 : 0) + (resB.success ? 1 : 0);
+    assert.equal(successCount, 1, "Exactly one user must win the final available redemption");
+
+    const winnerRes = resA.success ? resA : resB;
+    const loserRes = resA.success ? resB : resA;
+    assert.equal(winnerRes.redeemed, true);
+    assert.equal(loserRes.success, false);
+    assert.equal(loserRes.reason, "MAX_REDEMPTIONS_REACHED");
+
+    // Global counter must be exactly 1, never 2
+    const finalUsage = mockFirestore.get(usageKey);
+    assert.equal(finalUsage.totalRedemptions.integerValue, "1");
+
+    // Loser's user redemption document must NOT exist
+    const loserUid = resA.success ? userB : userA;
+    const loserDoc = mockFirestore.get(`users/${loserUid}/coupon_redemptions/${limitedCode}`);
+    assert.equal(loserDoc, undefined, "Loser's redemption record must not exist");
+  });
+
+  await test("Coupon Redemption: Precondition conflict retries and succeeds if quota is still available", async () => {
+    const retryCode = "RETRY_COUPON";
+    const testEnv = {
+      ...mockEnv,
+      ENVIRONMENT: "test",
+      COUPON_CONFIG_JSON: JSON.stringify({
+        [retryCode]: {
+          code: retryCode,
+          active: true,
+          maxRedemptions: 10,
+          discountPaise: 2000,
+          discountCycles: 3
+        }
+      })
+    };
+
+    const usageKey = `coupon_usage/${retryCode}`;
+    mockFirestore.set(usageKey, {
+      couponCode: { stringValue: retryCode },
+      totalRedemptions: { integerValue: "2" },
+      lastRedeemedAt: { timestampValue: "2026-11-20T00:00:00Z" }
+    });
+    mockDocUpdateTimes.set(usageKey, "2026-11-20T00:00:00.000001Z");
+
+    const uid = "user_retry_success_uid";
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${retryCode}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${retryCode}`);
+
+    // Inject a transient 412 error on the very first commit to simulate OCC race
+    let commitCount = 0;
+    mockFirestoreFaultInjector = async (urlStr, options) => {
+      if (urlStr.endsWith(":commit") && options.method === "POST") {
+        commitCount++;
+        if (commitCount === 1) {
+          // Advance the usage doc update time behind the scenes to trigger OCC mismatch
+          mockDocUpdateTimes.set(usageKey, "2026-11-20T00:00:00.000099Z");
+          return new Response(JSON.stringify({
+            error: { code: 412, message: "Precondition failed: updateTime mismatch", status: "FAILED_PRECONDITION" }
+          }), { status: 412 });
+        }
+      }
+      return undefined;
+    };
+
+    try {
+      const res = await recordCouponRedemption(uid, retryCode, "sub_retry_1", "pay_retry_1", testEnv);
+      assert.equal(res.success, true);
+      assert.equal(res.redeemed, true);
+      assert.ok(commitCount >= 2, "Must have retried after initial 412 conflict");
+
+      // Verify the count incremented to 3
+      const usageDoc = mockFirestore.get(usageKey);
+      assert.equal(usageDoc.totalRedemptions.integerValue, "3");
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("Introductory Trial: POST /api/verify-subscription accepts 200 paise (₹2) for introductory mandate authorization", async () => {
+    const uid = "user_intro_trial_verify";
+    const subId = "sub_intro_trial_verify_123";
+    const paymentId = "pay_intro_trial_verify_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "authenticated",
+      plan_id: mockEnv.RAZORPAY_PLAN_ID,
+      notes: { firebase_uid: uid },
+      current_start: nowSec,
+      current_end: nowSec + 7 * 86400
+    });
+
+    mockRazorpayPayments.set(paymentId, {
+      id: paymentId,
+      status: "captured",
+      amount: 200, // ₹2 introductory trial charge
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    const signature = computeHmacHex(`${paymentId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.220"
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: paymentId,
+        signature: signature
+      })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.status, "ACTIVE");
+
+    const statusDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(statusDoc.subscriptionStatus.stringValue, "ACTIVE");
+  });
+
+  await test("Promotional Lifecycle: subscription.charged handles cycle 1-3 (₹19) and cycle 4+ (₹29)", async () => {
+    const uid = "user_promo_lifecycle_test";
+    const subId = "sub_promo_lifecycle_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, {
+      firebaseUid: { stringValue: uid },
+      planId: { stringValue: "plan_promotional_29" },
+      couponCode: { stringValue: "PROMO19" }
+    });
+
+    // 1. Initial trial authorization (₹2) via webhook
+    const resIntro = await sendWebhook({
+      event: "subscription.charged",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: "plan_promotional_29",
+            current_start: nowSec,
+            current_end: nowSec + 7 * 86400,
+            created_at: nowSec
+          }
+        },
+        payment: {
+          entity: {
+            id: "pay_intro_trial_2",
+            amount: 200, // ₹2
+            currency: "INR",
+            created_at: nowSec
+          }
+        }
+      }
+    }, "evt_intro_trial_charge");
+    assert.equal(resIntro.status, 200);
+    let statusDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(statusDoc.subscriptionStatus.stringValue, "ACTIVE");
+    assert.equal(statusDoc.renewalCount?.integerValue || "0", "0"); // intro payment must NOT increment renewalCount
+
+    // 2. Cycle 1 charged (renewal 0): ₹19 (1900 paise)
+    const resCycle1 = await sendWebhook({
+      event: "subscription.charged",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: "plan_promotional_29",
+            current_start: nowSec + 7 * 86400,
+            current_end: nowSec + 37 * 86400,
+            created_at: nowSec + 10
+          }
+        },
+        payment: {
+          entity: {
+            id: "pay_cycle_1",
+            amount: 1900, // ₹19
+            currency: "INR",
+            created_at: nowSec + 10
+          }
+        }
+      }
+    }, "evt_cycle_1");
+    assert.equal(resCycle1.status, 200);
+    statusDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(statusDoc.renewalCount.integerValue, "1");
+
+    // Advance renewalCount to 3 in Firestore to simulate completion of 3 discounted cycles
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      ...statusDoc,
+      renewalCount: { integerValue: "3" }
+    });
+
+    // 3. Cycle 4 charged (renewal 3): ₹29 (2900 paise) should be ACCEPTED
+    const resCycle4 = await sendWebhook({
+      event: "subscription.charged",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: "plan_promotional_29",
+            current_start: nowSec + 97 * 86400,
+            current_end: nowSec + 127 * 86400,
+            created_at: nowSec + 20
+          }
+        },
+        payment: {
+          entity: {
+            id: "pay_cycle_4_valid",
+            amount: 2900, // ₹29 full promotional base price
+            currency: "INR",
+            created_at: nowSec + 20
+          }
+        }
+      }
+    }, "evt_cycle_4_valid");
+    assert.equal(resCycle4.status, 200);
+    statusDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(statusDoc.renewalCount.integerValue, "4");
+
+    // 4. If someone attempts to pass ₹19 (1900 paise) on cycle 4+ (renewalCount 4), it must be REJECTED
+    const resCycle5Wrong = await sendWebhook({
+      event: "subscription.charged",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: "plan_promotional_29",
+            current_start: nowSec + 127 * 86400,
+            current_end: nowSec + 157 * 86400,
+            created_at: nowSec + 30
+          }
+        },
+        payment: {
+          entity: {
+            id: "pay_cycle_5_wrong",
+            amount: 1900, // Still attempting ₹19 when cycle 4+ requires ₹29
+            currency: "INR",
+            created_at: nowSec + 30
+          }
+        }
+      }
+    }, "evt_cycle_5_wrong");
+    assert.equal(resCycle5Wrong.status, 200);
+    const bodyCycle5Wrong = await resCycle5Wrong.json();
+    assert.equal(bodyCycle5Wrong.status, "ignored_amount_mismatch");
+  });
+
+  await test("Promotional Lifecycle: Yearly subscription.charged accepts ₹249 for Year 1 and Year 2+ renewals", async () => {
+    const uid = "user_promo_yearly_lifecycle_test";
+    const subId = "sub_promo_yearly_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, {
+      firebaseUid: { stringValue: uid },
+      planId: { stringValue: "plan_yearly_promo_249" },
+      couponCode: { stringValue: "PROMO19" }
+    });
+
+    // 1. Year 1 charged (renewal 0): ₹249 (24900 paise) should be ACCEPTED
+    const resYear1 = await sendWebhook({
+      event: "subscription.charged",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: "plan_yearly_promo_249",
+            current_start: nowSec,
+            current_end: nowSec + 365 * 86400,
+            created_at: nowSec
+          }
+        },
+        payment: {
+          entity: {
+            id: "pay_year_1",
+            amount: 24900, // ₹249
+            currency: "INR",
+            created_at: nowSec
+          }
+        }
+      }
+    }, "evt_year_1");
+    assert.equal(resYear1.status, 200);
+    let statusDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(statusDoc.subscriptionStatus.stringValue, "ACTIVE");
+    assert.equal(statusDoc.renewalCount.integerValue, "1");
+
+    // 2. Year 2 charged (renewal 1): ₹249 (24900 paise) should also be ACCEPTED (indefinite ₹249)
+    const resYear2 = await sendWebhook({
+      event: "subscription.charged",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: "plan_yearly_promo_249",
+            current_start: nowSec + 365 * 86400,
+            current_end: nowSec + 730 * 86400,
+            created_at: nowSec + 100
+          }
+        },
+        payment: {
+          entity: {
+            id: "pay_year_2",
+            amount: 24900, // ₹249 indefinite renewal price
+            currency: "INR",
+            created_at: nowSec + 100
+          }
+        }
+      }
+    }, "evt_year_2");
+    assert.equal(resYear2.status, 200);
+    statusDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(statusDoc.renewalCount.integerValue, "2");
+
+    // 3. Year 2 with mismatched price (e.g. ₹299 or standard ₹349) must be REJECTED
+    const resYear2Wrong = await sendWebhook({
+      event: "subscription.charged",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: "plan_yearly_promo_249",
+            current_start: nowSec + 730 * 86400,
+            current_end: nowSec + 1095 * 86400,
+            created_at: nowSec + 200
+          }
+        },
+        payment: {
+          entity: {
+            id: "pay_year_2_wrong",
+            amount: 29900, // Obsolete price ₹299 should now be rejected
+            currency: "INR",
+            created_at: nowSec + 200
+          }
+        }
+      }
+    }, "evt_year_2_wrong");
+    assert.equal(resYear2Wrong.status, 200);
+    const bodyYear2Wrong = await resYear2Wrong.json();
+    assert.equal(bodyYear2Wrong.status, "ignored_amount_mismatch");
+  });
+
+  await test("Production Bugfix: Introductory Trial verification succeeds when Razorpay current_start/current_end are null/omitted", async () => {
+    const uid = "user_intro_realistic_null_dates";
+    const subId = "sub_intro_realistic_123";
+    const paymentId = "pay_intro_realistic_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Realistic Razorpay representation for future start_at: current_start and current_end are NOT set!
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "authenticated",
+      plan_id: mockEnv.RAZORPAY_PLAN_ID,
+      start_at: nowSec + 7 * 86400,
+      notes: { firebase_uid: uid }
+    });
+
+    mockRazorpayPayments.set(paymentId, {
+      id: paymentId,
+      status: "captured",
+      amount: 200, // ₹2 introductory charge
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    const signature = computeHmacHex(`${paymentId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.221"
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: paymentId,
+        signature: signature
+      })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.status, "ACTIVE");
+
+    // Verify Firestore document has 7-day trial dates and active premium
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.ok(subDoc);
+    assert.equal(subDoc.subscriptionStatus.stringValue, "ACTIVE");
+    assert.equal(subDoc.premium.booleanValue, true);
+    assert.equal(subDoc.isIntroductoryAccess.booleanValue, true);
+    assert.ok(subDoc.currentPeriodStart.timestampValue);
+    assert.ok(subDoc.currentPeriodEnd.timestampValue);
+  });
+
+  await test("Production Bugfix: POST /api/verify-subscription accepts Standard Yearly payment (34900 paise, 365 days)", async () => {
+    const uid = "user_yearly_std_verify_test";
+    const subId = "sub_yearly_std_verify_123";
+    const paymentId = "pay_yearly_std_verify_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: "plan_yearly_std_349",
+      current_start: nowSec,
+      current_end: nowSec + 365 * 86400,
+      notes: { firebase_uid: uid, plan_type: "yearly" }
+    });
+
+    mockRazorpayPayments.set(paymentId, {
+      id: paymentId,
+      status: "captured",
+      amount: 34900, // ₹349
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    const signature = computeHmacHex(`${paymentId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.222"
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: paymentId,
+        signature: signature
+      })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.status, "ACTIVE");
+
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.ok(subDoc);
+    assert.equal(subDoc.subscriptionStatus.stringValue, "ACTIVE");
+    assert.equal(subDoc.premium.booleanValue, true);
+    assert.equal(subDoc.isIntroductoryAccess.booleanValue, false);
+  });
+
+  await test("Production Bugfix: POST /api/verify-subscription accepts Promotional Yearly Year 1 payment (24900 paise, 365 days)", async () => {
+    const uid = "user_yearly_promo_verify_test";
+    const subId = "sub_yearly_promo_verify_123";
+    const paymentId = "pay_yearly_promo_verify_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: "plan_yearly_promo_249",
+      current_start: nowSec,
+      current_end: nowSec + 365 * 86400,
+      notes: { firebase_uid: uid, plan_type: "yearly", coupon_code: "PROMOYEAR" }
+    });
+
+    mockRazorpayPayments.set(paymentId, {
+      id: paymentId,
+      status: "captured",
+      amount: 24900, // ₹249 Year 1
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    const signature = computeHmacHex(`${paymentId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.223"
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: paymentId,
+        signature: signature
+      })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.status, "ACTIVE");
+  });
+
+  await test("Production Bugfix: POST /api/verify-subscription rejects Monthly amount (3900 paise) for Yearly plan", async () => {
+    const uid = "user_yearly_mismatch_test";
+    const subId = "sub_yearly_mismatch_123";
+    const paymentId = "pay_yearly_mismatch_123";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: "plan_yearly_std_349",
+      current_start: nowSec,
+      current_end: nowSec + 365 * 86400,
+      notes: { firebase_uid: uid, plan_type: "yearly" }
+    });
+
+    mockRazorpayPayments.set(paymentId, {
+      id: paymentId,
+      status: "captured",
+      amount: 3900, // Wrong: sending monthly amount for yearly plan
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    const signature = computeHmacHex(`${paymentId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.224"
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: paymentId,
+        signature: signature
+      })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /Payment amount does not match configured plan/);
+  });
+
+  await test("Production Bugfix: Webhook subscription.authenticated persists mandateStatus AUTHENTICATED without falsely granting premium", async () => {
+    const uid = "user_webhook_mandate_only";
+    const subId = "sub_webhook_mandate_only_123";
+
+    mockFirestore.delete(`users/${uid}/subscription/status`);
+
+    const res = await sendWebhook({
+      event: "subscription.authenticated",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: mockEnv.RAZORPAY_PLAN_ID,
+            notes: { firebase_uid: uid }
+          }
+        }
+      }
+    }, "evt_mandate_only_1");
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.ok(subDoc);
+    assert.equal(subDoc.mandateStatus.stringValue, "AUTHENTICATED");
+    // Ensure premium is NOT granted merely because mandate was authenticated
+    assert.ok(!subDoc.premium || subDoc.premium.booleanValue === false);
+    assert.notEqual(subDoc.subscriptionStatus?.stringValue, "ACTIVE");
+  });
+
+  await test("Production Bugfix: Webhook subscription.authenticated with captured ₹2 trial payment activates 7-day trial", async () => {
+    const uid = "user_webhook_trial_charge";
+    const subId = "sub_webhook_trial_charge_123";
+    const payId = "pay_webhook_trial_charge_123";
+
+    const res = await sendWebhook({
+      event: "subscription.authenticated",
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: mockEnv.RAZORPAY_PLAN_ID,
+            notes: { firebase_uid: uid }
+          }
+        },
+        payment: {
+          entity: {
+            id: payId,
+            status: "captured",
+            amount: 200, // ₹2 introductory trial charge
+            currency: "INR",
+            notes: { firebase_uid: uid }
+          }
+        }
+      }
+    }, "evt_trial_charge_1");
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.ok(subDoc);
+    assert.equal(subDoc.subscriptionStatus.stringValue, "ACTIVE");
+    assert.equal(subDoc.premium.booleanValue, true);
+    assert.equal(subDoc.isIntroductoryAccess.booleanValue, true);
+    assert.equal(subDoc.latestPaymentId.stringValue, payId);
+  });
+
+  await test("Production Bugfix: POST /api/create-subscription sets total_count to 10 for yearly plans", async () => {
+    const uid = "user_create_yearly_plan";
+    const token = createMockFirebaseIdToken(uid);
+
+    mockFirestore.delete(`users/${uid}/subscription/status`);
+
+    let capturedPayload = null;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, options) => {
+      if (url.toString().includes("/v1/subscriptions")) {
+        capturedPayload = JSON.parse(options.body);
+        return new Response(JSON.stringify({
+          id: "sub_yearly_created_mock",
+          status: "created"
+        }), { status: 200 });
+      }
+      return originalFetch(url, options);
+    };
+
+    try {
+      const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`,
+          "CF-Connecting-IP": "198.51.100.225"
+        },
+        body: JSON.stringify({ planId: "plan_yearly" })
+      });
+
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      assert.ok(capturedPayload);
+      assert.equal(capturedPayload.total_count, 10); // 10 annual cycles, NOT 120!
+      assert.equal(capturedPayload.notes.plan_type, "yearly");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  // =========================================================================
+  // PHASE 1 VERIFICATION: NEUTRALIZE UNAUTHORIZED FREE TRIAL GRANTING
+  // =========================================================================
+
+  await test("PHASE-1-01: New Google account cannot obtain free trial through ensure-subscription (receives NONE)", async () => {
+    const uid = "user_phase1_new_account";
+    const googleSub = "google_sub_phase1_new_account";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+
+    mockFirestore.delete(`users/${uid}/subscription/status`);
+    const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
+    mockFirestore.delete(`trial_identities/${identityKey}`);
+
+    const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.51" }
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "NONE");
+    assert.equal(body.trialActive, false);
+    assert.equal(body.premium, false);
+    assert.equal(body.trialAlreadyClaimed, false);
+    assert.equal(mockFirestore.has(`trial_identities/${identityKey}`), false, "Must NOT create trial_identities for new user");
+
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.ok(doc);
+    assert.equal(doc.subscriptionStatus?.stringValue, "NONE");
+    assert.equal(doc.premium?.booleanValue, false);
+  });
+
+  await test("PHASE-1-02: Existing legacy trial remains active until its original expiration", async () => {
+    const uid = "user_phase1_legacy_trial";
+    const googleSub = "google_sub_phase1_legacy_trial";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+
+    const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
+    const originalTrialEndMs = Date.now() + 4 * 86400000;
+    const claimedAtIso = new Date(Date.now() - 3 * 86400000).toISOString();
+    mockFirestore.set(`trial_identities/${identityKey}`, {
+      claimedAt: { timestampValue: claimedAtIso },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() }
+    });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "TRIAL" },
+      trialStart: { timestampValue: claimedAtIso },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() },
+      premium: { booleanValue: false }
+    });
+
+    const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.52" }
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "TRIAL");
+    assert.equal(body.trialActive, true);
+    assert.equal(body.trialEnd, originalTrialEndMs);
+  });
+
+  await test("PHASE-1-03: Existing legacy trial cannot be extended by repeated endpoint calls", async () => {
+    const uid = "user_phase1_repeat_legacy";
+    const googleSub = "google_sub_phase1_repeat_legacy";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+
+    const identityKey = await computeTrialIdentityHash(googleSub, mockEnv.TRIAL_SECRET_KEY);
+    const originalTrialEndMs = Date.now() + 2 * 86400000;
+    mockFirestore.set(`trial_identities/${identityKey}`, {
+      claimedAt: { timestampValue: new Date(Date.now() - 5 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(originalTrialEndMs).toISOString() }
+    });
+
+    for (let i = 0; i < 3; i++) {
+      const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": `198.51.100.${53 + i}` }
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.subscriptionStatus, "TRIAL");
+      assert.equal(body.trialEnd, originalTrialEndMs, `Call ${i + 1} must strictly preserve original trialEnd`);
+    }
+  });
+
+  await test("PHASE-1-04: Existing Razorpay introductory trial remains active", async () => {
+    const uid = "user_phase1_razorpay_intro";
+    const googleSub = "google_sub_phase1_razorpay_intro";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const futureMs = Date.now() + 5 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      isIntroductoryAccess: { booleanValue: true },
+      subscriptionId: { stringValue: "sub_phase1_intro_123" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.56" }
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "ACTIVE");
+    assert.equal(body.premium, true);
+  });
+
+  await test("PHASE-1-05: Existing paid subscriber remains active", async () => {
+    const uid = "user_phase1_paid_subscriber";
+    const googleSub = "google_sub_phase1_paid_subscriber";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const futureMs = Date.now() + 25 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      subscriptionId: { stringValue: "sub_phase1_paid_monthly_456" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.57" }
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "ACTIVE");
+    assert.equal(body.premium, true);
+    assert.equal(body.subscriptionId, "sub_phase1_paid_monthly_456");
+  });
+
+  await test("PHASE-1-06: Expired subscription cannot obtain a fresh trial", async () => {
+    const uid = "user_phase1_expired_sub";
+    const googleSub = "google_sub_phase1_expired_sub";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const pastMs = Date.now() - 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "EXPIRED" },
+      premium: { booleanValue: false },
+      subscriptionId: { stringValue: "sub_phase1_expired_789" },
+      currentPeriodEnd: { timestampValue: new Date(pastMs).toISOString() }
+    });
+
+    const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.58" }
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "EXPIRED");
+    assert.equal(body.premium, false);
+    assert.equal(body.trialActive, false);
+  });
+
+  await test("PHASE-1-07: Temporary Razorpay API failure does not overwrite a valid entitlement", async () => {
+    const uid = "user_phase1_gateway_outage";
+    const googleSub = "google_sub_phase1_gateway_outage";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const pastMs = Date.now() - 1 * 86400000;
+    const subId = "sub_phase1_gateway_outage_001";
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      subscriptionId: { stringValue: subId },
+      currentPeriodEnd: { timestampValue: new Date(pastMs).toISOString() }
+    });
+
+    mockRazorpayFaultInjector = (url) => {
+      if (url.includes(subId)) {
+        return new Response(JSON.stringify({ error: { code: "GATEWAY_TIMEOUT" } }), { status: 504 });
+      }
+      return undefined;
+    };
+
+    try {
+      const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.59" }
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+
+      // Firestore must remain intact and NOT be mutated to EXPIRED during outage
+      const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+      assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE", "Document must not be mutated to EXPIRED on transient outage");
+    } finally {
+      mockRazorpayFaultInjector = null;
+    }
+  });
+
+  await test("PHASE-1-08: Offline lease generation continues for legitimate entitlements and rejects unentitled new users", async () => {
+    const paidUid = "user_phase1_lease_paid";
+    const newUid = "user_phase1_lease_new";
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${paidUid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_phase1_paid_lease_123" },
+      latestPaymentId: { stringValue: "pay_phase1_paid_lease_123" },
+      premium: { booleanValue: true },
+      planId: { stringValue: "plan_TdtgehXIhzQ8U9" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    mockFirestore.set(`users/${newUid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "NONE" },
+      premium: { booleanValue: false }
+    });
+
+    // 1. Paid user requests lease -> 200 with server-signed token
+    const paidToken = createMockFirebaseIdToken(paidUid);
+    const paidLeaseReq = new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${paidToken}`, "CF-Connecting-IP": "198.51.100.60" }
+    });
+    const paidLeaseRes = await worker.fetch(paidLeaseReq, mockEnv, {});
+    assert.equal(paidLeaseRes.status, 200, "Paid user must receive signed lease");
+    const paidLeaseData = await paidLeaseRes.json();
+    assert.ok(paidLeaseData.signature);
+    assert.equal(paidLeaseData.accessMode, "ACTIVE");
+
+    // 2. New unentitled user requests lease -> 403 Forbidden
+    const newToken = createMockFirebaseIdToken(newUid);
+    const newLeaseReq = new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${newToken}`, "CF-Connecting-IP": "198.51.100.61" }
+    });
+    const newLeaseRes = await worker.fetch(newLeaseReq, mockEnv, {});
+    assert.equal(newLeaseRes.status, 403, "New user with NONE status must be rejected with 403");
+  });
+
+  await test("PHASE-1-09: Repeated endpoint requests cannot grant additional access", async () => {
+    const uid = "user_phase1_repeat_abuse";
+    const googleSub = "google_sub_phase1_repeat_abuse";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+
+    mockFirestore.delete(`users/${uid}/subscription/status`);
+
+    for (let i = 0; i < 5; i++) {
+      const req = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": `198.51.100.${70 + i}` }
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.subscriptionStatus, "NONE", `Iteration ${i + 1} must receive NONE`);
+      assert.equal(data.trialActive, false);
+      assert.equal(data.premium, false);
+    }
+  });
+
+  await test("PHASE-1-10: Google account switching cannot use this endpoint to obtain another free trial", async () => {
+    const account1Uid = "user_phase1_switch_acc1";
+    const account1Sub = "google_sub_phase1_switch_acc1";
+    const account2Uid = "user_phase1_switch_acc2";
+    const account2Sub = "google_sub_phase1_switch_acc2";
+
+    const token1 = createMockFirebaseIdToken(account1Uid, "refocus-504119", false, account1Sub);
+    const token2 = createMockFirebaseIdToken(account2Uid, "refocus-504119", false, account2Sub);
+
+    mockFirestore.delete(`users/${account1Uid}/subscription/status`);
+    mockFirestore.delete(`users/${account2Uid}/subscription/status`);
+
+    // Account 1 calls ensure-subscription -> receives NONE
+    const req1 = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token1}`, "CF-Connecting-IP": "198.51.100.81" }
+    });
+    const res1 = await worker.fetch(req1, mockEnv, {});
+    assert.equal(res1.status, 200);
+    const data1 = await res1.json();
+    assert.equal(data1.subscriptionStatus, "NONE");
+    assert.equal(data1.trialActive, false);
+
+    // User switches to Account 2 on same device/IP -> ALSO receives NONE
+    const req2 = new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token2}`, "CF-Connecting-IP": "198.51.100.81" }
+    });
+    const res2 = await worker.fetch(req2, mockEnv, {});
+    assert.equal(res2.status, 200);
+    const data2 = await res2.json();
+    assert.equal(data2.subscriptionStatus, "NONE", "Account 2 must ALSO receive NONE");
+    assert.equal(data2.trialActive, false);
+    assert.equal(data2.premium, false);
+  });
+
+  // =========================================================================
+  // PHASE 1.2: STATUS-FIRST & ANTI-TIMESTAMP-DOMINANCE REGRESSION SUITE
+  // =========================================================================
+
+  // Group 1: Paid subscription state tests (1-10)
+  await test("PHASE-1.2-01: ACTIVE + valid verified payment evidence + future period end -> access granted", async () => {
+    const uid = "user_p12_01";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_p12_valid_01" },
+      latestPaymentId: { stringValue: "pay_p12_valid_01" },
+      premium: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.91" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "ACTIVE");
+    assert.equal(body.premium, true);
+    assert.equal(body.subscriptionId, "sub_p12_valid_01");
+  });
+
+  await test("PHASE-1.2-02: ACTIVE + missing payment evidence + future period end -> no access", async () => {
+    const uid = "user_p12_02";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    // ACTIVE status and future timestamp, but NO subscriptionId and NO latestPaymentId
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.92" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false, "Must not grant premium without authoritative payment evidence");
+    assert.equal(body.subscriptionStatus, "ACTIVE");
+  });
+
+  await test("PHASE-1.2-03: PENDING + future period end -> no access", async () => {
+    const uid = "user_p12_03";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "PENDING" },
+      subscriptionId: { stringValue: "sub_p12_pending" },
+      latestPaymentId: { stringValue: "pay_p12_pending" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.93" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false, "PENDING status must not grant premium on ensure-subscription");
+    assert.equal(body.subscriptionStatus, "PENDING");
+  });
+
+  await test("PHASE-1.2-04: EXPIRED + future period end -> no access", async () => {
+    const uid = "user_p12_04";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "EXPIRED" },
+      subscriptionId: { stringValue: "sub_p12_expired" },
+      latestPaymentId: { stringValue: "pay_p12_expired" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.94" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false, "EXPIRED status must not be promoted or grant premium");
+    assert.equal(body.subscriptionStatus, "EXPIRED");
+  });
+
+  await test("PHASE-1.2-05: FAILED + future period end -> no access", async () => {
+    const uid = "user_p12_05";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "FAILED" },
+      subscriptionId: { stringValue: "sub_p12_failed" },
+      latestPaymentId: { stringValue: "pay_p12_failed" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.95" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false, "FAILED status must not grant premium");
+    assert.equal(body.subscriptionStatus, "FAILED");
+  });
+
+  await test("PHASE-1.2-06: HALTED + future period end -> no access", async () => {
+    const uid = "user_p12_06";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "HALTED" },
+      subscriptionId: { stringValue: "sub_p12_halted" },
+      latestPaymentId: { stringValue: "pay_p12_halted" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.96" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false, "HALTED status must not grant premium");
+    assert.equal(body.subscriptionStatus, "HALTED");
+  });
+
+  await test("PHASE-1.2-07: NONE + future period end -> no access", async () => {
+    const uid = "user_p12_07";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "NONE" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.97" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false, "NONE status must not grant premium");
+    assert.equal(body.subscriptionStatus, "NONE");
+  });
+
+  await test("PHASE-1.2-08: Unknown status + future period end -> no access", async () => {
+    const uid = "user_p12_08";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 15 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "CORRUPTED_UNKNOWN_STATE" },
+      subscriptionId: { stringValue: "sub_p12_unknown" },
+      latestPaymentId: { stringValue: "pay_p12_unknown" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.51.100.98" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false, "Unknown status must fail closed");
+    assert.equal(body.subscriptionStatus, "CORRUPTED_UNKNOWN_STATE");
+  });
+
+  await test("PHASE-1.2-09: CANCELLED + valid paid entitlement + future period end + cancelAtPeriodEnd -> access retained", async () => {
+    const uid = "user_p12_09";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "CANCELLED" },
+      cancelAtPeriodEnd: { booleanValue: true },
+      subscriptionId: { stringValue: "sub_p12_cancelled_valid" },
+      latestPaymentId: { stringValue: "pay_p12_cancelled_valid" },
+      premium: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.9" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "CANCELLED");
+    assert.equal(body.premium, true, "Cancelled user within active period retains access");
+  });
+
+  await test("PHASE-1.2-10: CANCELLED after original period end -> no access", async () => {
+    const uid = "user_p12_10";
+    const token = createMockFirebaseIdToken(uid);
+    const pastMs = Date.now() - 5 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "CANCELLED" },
+      cancelAtPeriodEnd: { booleanValue: true },
+      subscriptionId: { stringValue: "sub_p12_cancelled_expired" },
+      latestPaymentId: { stringValue: "pay_p12_cancelled_expired" },
+      premium: { booleanValue: false },
+      currentPeriodEnd: { timestampValue: new Date(pastMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.10" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.premium, false);
+    assert.equal(body.subscriptionStatus, "EXPIRED");
+  });
+
+  // Group 2: Introductory subscription tests (11-13)
+  await test("PHASE-1.2-11: Successfully verified ₹2 introductory payment -> legitimate introductory access", async () => {
+    const uid = "user_p12_11";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 6 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_p12_intro_valid" },
+      latestPaymentId: { stringValue: "pay_p12_intro_valid" },
+      isIntroductoryAccess: { booleanValue: true },
+      premium: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.11" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "ACTIVE");
+    assert.equal(body.premium, true);
+  });
+
+  await test("PHASE-1.2-12: Created subscription without captured ₹2 payment -> no access", async () => {
+    const uid = "user_p12_12";
+    const token = createMockFirebaseIdToken(uid);
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "NONE" },
+      subscriptionId: { stringValue: "sub_p12_created_unpaid" },
+      mandateStatus: { stringValue: "CREATED" }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.12" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "NONE");
+    assert.equal(body.premium, false);
+  });
+
+  await test("PHASE-1.2-13: Pending mandate authentication without verified capture -> no access", async () => {
+    const uid = "user_p12_13";
+    const token = createMockFirebaseIdToken(uid);
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "NONE" },
+      subscriptionId: { stringValue: "sub_p12_auth_only" },
+      mandateStatus: { stringValue: "AUTHENTICATED" }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.13" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "NONE");
+    assert.equal(body.premium, false);
+  });
+
+  // Group 3: Legacy trial tests (14-17)
+  await test("PHASE-1.2-14: Valid unexpired legacy trial -> access retained", async () => {
+    const uid = "user_p12_14";
+    const googleSub = "google_sub_p12_14";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const futureTrialEndMs = Date.now() + 3 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "TRIAL" },
+      trialStart: { timestampValue: new Date(Date.now() - 4 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(futureTrialEndMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.14" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "TRIAL");
+    assert.equal(body.trialActive, true);
+    assert.equal(body.trialEnd, futureTrialEndMs);
+  });
+
+  await test("PHASE-1.2-15: Expired legacy trial with stale future currentPeriodEnd -> no access", async () => {
+    const uid = "user_p12_15";
+    const googleSub = "google_sub_p12_15";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const pastTrialEndMs = Date.now() - 2 * 86400000;
+    const futurePeriodEndMs = Date.now() + 10 * 86400000;
+
+    // Legacy trial expired, but contains a stale/forged future currentPeriodEnd with no payment ID or sub ID
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "EXPIRED" },
+      trialEnd: { timestampValue: new Date(pastTrialEndMs).toISOString() },
+      currentPeriodEnd: { timestampValue: new Date(futurePeriodEndMs).toISOString() },
+      premium: { booleanValue: false }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.15" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "EXPIRED");
+    assert.equal(body.premium, false);
+    assert.equal(body.trialActive, false);
+  });
+
+  await test("PHASE-1.2-16: Missing or malformed trialEnd -> no access", async () => {
+    const uid = "user_p12_16";
+    const googleSub = "google_sub_p12_16";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "TRIAL" },
+      trialEnd: { stringValue: "malformed_not_a_date" }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.16" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.trialActive, false);
+    assert.equal(body.premium, false);
+  });
+
+  await test("PHASE-1.2-17: Repeated reconciliation does not extend trial expiry", async () => {
+    const uid = "user_p12_17";
+    const googleSub = "google_sub_p12_17";
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const initialTrialEndMs = Date.now() + 4 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "TRIAL" },
+      trialStart: { timestampValue: new Date(Date.now() - 3 * 86400000).toISOString() },
+      trialEnd: { timestampValue: new Date(initialTrialEndMs).toISOString() }
+    });
+
+    for (let i = 0; i < 3; i++) {
+      const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": `198.18.0.${17 + i}` }
+      }), mockEnv, {});
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.trialEnd, initialTrialEndMs);
+    }
+  });
+
+  // Group 4: Offline lease tests (18-26)
+  await test("PHASE-1.2-18: Legitimate active paid subscription -> valid lease", async () => {
+    const uid = "user_p12_18";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 20 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_p12_18_paid" },
+      latestPaymentId: { stringValue: "pay_p12_18_paid" },
+      planId: { stringValue: "reeltrak_pro_monthly" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() },
+      premium: { booleanValue: true }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.18" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accessMode, "ACTIVE");
+    assert.ok(body.signature);
+  });
+
+  await test("PHASE-1.2-19: Legitimate introductory entitlement -> valid lease", async () => {
+    const uid = "user_p12_19";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 6 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_p12_19_intro" },
+      latestPaymentId: { stringValue: "pay_p12_19_intro" },
+      isIntroductoryAccess: { booleanValue: true },
+      planId: { stringValue: "reeltrak_pro_monthly" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() },
+      premium: { booleanValue: true }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.19" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accessMode, "ACTIVE");
+    assert.ok(body.signature);
+  });
+
+  await test("PHASE-1.2-20: Legitimate unexpired legacy trial -> valid lease", async () => {
+    const uid = "user_p12_20";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 5 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "TRIAL" },
+      trialEnd: { timestampValue: new Date(futureMs).toISOString() },
+      planId: { stringValue: "reeltrak_pro_monthly" }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.20" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accessMode, "TRIAL");
+    assert.ok(body.signature);
+  });
+
+  await test("PHASE-1.2-21: PENDING with future period end -> HTTP 403", async () => {
+    const uid = "user_p12_21";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "PENDING" },
+      subscriptionId: { stringValue: "sub_p12_21" },
+      latestPaymentId: { stringValue: "pay_p12_21" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.21" }
+    }), mockEnv, {});
+    assert.equal(res.status, 403);
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc.subscriptionStatus?.stringValue, "PENDING", "Must not mutate PENDING in Firestore");
+  });
+
+  await test("PHASE-1.2-22: EXPIRED with future period end -> HTTP 403", async () => {
+    const uid = "user_p12_22";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "EXPIRED" },
+      subscriptionId: { stringValue: "sub_p12_22" },
+      latestPaymentId: { stringValue: "pay_p12_22" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.22" }
+    }), mockEnv, {});
+    assert.equal(res.status, 403);
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc.subscriptionStatus?.stringValue, "EXPIRED", "Must not mutate EXPIRED in Firestore");
+  });
+
+  await test("PHASE-1.2-23: FAILED with future period end -> HTTP 403", async () => {
+    const uid = "user_p12_23";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "FAILED" },
+      subscriptionId: { stringValue: "sub_p12_23" },
+      latestPaymentId: { stringValue: "pay_p12_23" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.23" }
+    }), mockEnv, {});
+    assert.equal(res.status, 403);
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc.subscriptionStatus?.stringValue, "FAILED", "Must not mutate FAILED in Firestore");
+  });
+
+  await test("PHASE-1.2-24: NONE with future period end -> HTTP 403", async () => {
+    const uid = "user_p12_24";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "NONE" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.24" }
+    }), mockEnv, {});
+    assert.equal(res.status, 403);
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc.subscriptionStatus?.stringValue, "NONE", "Must not mutate NONE in Firestore");
+  });
+
+  await test("PHASE-1.2-25: Unknown status with future period end -> HTTP 403", async () => {
+    const uid = "user_p12_25";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "UNRECOGNIZED_STATUS_XYZ" },
+      subscriptionId: { stringValue: "sub_p12_25" },
+      latestPaymentId: { stringValue: "pay_p12_25" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.25" }
+    }), mockEnv, {});
+    assert.equal(res.status, 403);
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc.subscriptionStatus?.stringValue, "UNRECOGNIZED_STATUS_XYZ", "Must not mutate unknown status in Firestore");
+  });
+
+  await test("PHASE-1.2-26: Lease request does not promote or mutate invalid subscription state in Firestore", async () => {
+    const uid = "user_p12_26";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "PENDING" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.26" }
+    }), mockEnv, {});
+    assert.equal(res.status, 403);
+
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc.subscriptionStatus?.stringValue, "PENDING", "Firestore state must remain intact and not promoted to ACTIVE");
+  });
+
+  // =========================================================================
+  // 17. PHASE 1.6A: DISPUTE & CHARGEBACK PROTECTION TESTS
+  // =========================================================================
+
+  await test("DISPUTE-01: Dispute creation records the correct payment and subscription", async () => {
+    const uid = "user_disp_01";
+    const subId = "sub_disp_01";
+    const payId = "pay_disp_01";
+    const dispId = "disp_01";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`payment_events/${payId}`, {
+      firebaseUid: { stringValue: uid },
+      subscriptionId: { stringValue: subId },
+      paymentId: { stringValue: payId }
+    });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      premium: { booleanValue: true },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const res = await sendWebhook({
+      event: "payment.dispute.created",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "open", reason_code: "fraud", amount: 3900 } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, true);
+    assert.equal(subDoc.disputedPaymentId?.stringValue, payId);
+    assert.equal(subDoc.disputeId?.stringValue, dispId);
+
+    const dispDoc = mockFirestore.get(`users/${uid}/subscription_disputes/${dispId}`);
+    assert.ok(dispDoc, "Dispute subcollection doc must be created");
+    assert.equal(dispDoc.disputeId?.stringValue, dispId);
+    assert.equal(dispDoc.paymentId?.stringValue, payId);
+    assert.equal(dispDoc.status?.stringValue, "created");
+  });
+
+  await test("DISPUTE-02: Disputed payment cannot grant a new premium entitlement", async () => {
+    const uid = "user_disp_02";
+    const subId = "sub_disp_02";
+    const payId = "pay_disp_02";
+    const dispId = "disp_02";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription_disputes/${payId}`, {
+      status: { stringValue: "under_review" },
+      paymentId: { stringValue: payId }
+    });
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: "plan_monthly",
+      current_start: nowSec - 100,
+      current_end: nowSec + 30 * 86400,
+      notes: { firebase_uid: uid }
+    });
+
+    mockRazorpayPayments.set(payId, {
+      id: payId,
+      status: "captured",
+      amount: 3900,
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    const signature = computeHmacHex(`${payId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "CF-Connecting-IP": "198.51.100.225"
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: payId,
+        signature: signature
+      })
+    });
+
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 403, "Disputed payment must be rejected during verification");
+    const json = await res.json();
+    assert.match(json.error, /under dispute/);
+  });
+
+  await test("DISPUTE-03: Disputed payment cannot renew an entitled lease", async () => {
+    const uid = "user_disp_03";
+    const token = createMockFirebaseIdToken(uid);
+    const futureMs = Date.now() + 10 * 86400000;
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: "sub_disp_03" },
+      latestPaymentId: { stringValue: "pay_disp_03" },
+      currentPeriodEnd: { timestampValue: new Date(futureMs).toISOString() },
+      disputeHold: { booleanValue: true },
+      disputeId: { stringValue: "disp_03" }
+    });
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/subscription/lease", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": "198.18.0.33" }
+    }), mockEnv, {});
+
+    assert.equal(res.status, 403, "Lease must fail closed when disputeHold is true");
+    const json = await res.json();
+    assert.equal(json.status, "DISPUTED");
+  });
+
+  await test("DISPUTE-04: Under-review event preserves the hold", async () => {
+    const uid = "user_disp_04";
+    const subId = "sub_disp_04";
+    const payId = "pay_disp_04";
+    const dispId = "disp_04";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      disputeHold: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const res = await sendWebhook({
+      event: "payment.dispute.under_review",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "under_review" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, true, "Under review must maintain dispute hold");
+    const dispDoc = mockFirestore.get(`users/${uid}/subscription_disputes/${dispId}`);
+    assert.equal(dispDoc.status?.stringValue, "under_review");
+  });
+
+  await test("DISPUTE-05: Action-required event preserves the hold", async () => {
+    const uid = "user_disp_05";
+    const subId = "sub_disp_05";
+    const payId = "pay_disp_05";
+    const dispId = "disp_05";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      disputeHold: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const res = await sendWebhook({
+      event: "payment.dispute.action_required",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "action_required" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, true);
+    const dispDoc = mockFirestore.get(`users/${uid}/subscription_disputes/${dispId}`);
+    assert.equal(dispDoc.status?.stringValue, "action_required");
+  });
+
+  await test("DISPUTE-06: Dispute lost revokes the matching entitlement", async () => {
+    const uid = "user_disp_06";
+    const subId = "sub_disp_06";
+    const payId = "pay_disp_06";
+    const dispId = "disp_06";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      disputeHold: { booleanValue: true },
+      premium: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const res = await sendWebhook({
+      event: "payment.dispute.lost",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "lost" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.subscriptionStatus?.stringValue, "CANCELLED");
+    assert.equal(subDoc.premium?.booleanValue, false);
+    assert.equal(subDoc.disputeHold?.booleanValue, false);
+    assert.ok(subDoc.disputeLostAt);
+    assert.equal(subDoc.disputeLostId?.stringValue, dispId);
+  });
+
+  await test("DISPUTE-07: Dispute won does not independently grant entitlement without valid unexpired period", async () => {
+    const uid = "user_disp_07";
+    const subId = "sub_disp_07";
+    const payId = "pay_disp_07";
+    const dispId = "disp_07";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const pastSec = nowSec - 3600; // expired period
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      disputeHold: { booleanValue: true },
+      premium: { booleanValue: false },
+      currentPeriodEnd: { timestampValue: new Date(pastSec * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const res = await sendWebhook({
+      event: "payment.dispute.won",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "won" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, false, "Dispute hold cleared");
+    assert.equal(subDoc.premium?.booleanValue, false, "Must NOT grant premium if period is expired");
+  });
+
+  await test("DISPUTE-08: Dispute won can restore access only through authoritative reconciliation", async () => {
+    const uid = "user_disp_08";
+    const subId = "sub_disp_08";
+    const payId = "pay_disp_08";
+    const dispId = "disp_08";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const futureSec = nowSec + 15 * 86400; // valid unexpired period
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      disputeHold: { booleanValue: true },
+      premium: { booleanValue: false },
+      currentPeriodEnd: { timestampValue: new Date(futureSec * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const res = await sendWebhook({
+      event: "payment.dispute.won",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "won" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, false);
+    assert.equal(subDoc.premium?.booleanValue, true);
+    assert.equal(subDoc.disputeWonId?.stringValue, dispId);
+  });
+
+  await test("DISPUTE-09: Dispute closed with ambiguous outcome does not restore access", async () => {
+    const uid = "user_disp_09";
+    const subId = "sub_disp_09";
+    const payId = "pay_disp_09";
+    const dispId = "disp_09";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      disputeHold: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    // Dispute closed with unverified/ambiguous status
+    const res = await sendWebhook({
+      event: "payment.dispute.closed",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "closed_arbitrated" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, true, "Dispute hold must be retained for ambiguous closure");
+  });
+
+  await test("DISPUTE-10: Older payment dispute does not revoke a newer paid cycle", async () => {
+    const uid = "user_disp_10";
+    const subId = "sub_disp_10";
+    const oldPayId = "pay_disp_10_old";
+    const newPayId = "pay_disp_10_new";
+    const dispId = "disp_10";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`payment_events/${oldPayId}`, {
+      firebaseUid: { stringValue: uid },
+      subscriptionId: { stringValue: subId },
+      paymentId: { stringValue: oldPayId }
+    });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringId: subId },
+      latestPaymentId: { stringValue: newPayId }, // NEW payment
+      premium: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    // Old payment dispute is lost
+    const res = await sendWebhook({
+      event: "payment.dispute.lost",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: oldPayId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: oldPayId, status: "lost" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.subscriptionStatus?.stringValue, "ACTIVE", "Active status must not be revoked by older payment dispute");
+    assert.equal(subDoc.premium?.booleanValue, true);
+    assert.equal(subDoc.disputeHold?.booleanValue, undefined);
+  });
+
+  await test("DISPUTE-11: Duplicate dispute delivery is idempotent", async () => {
+    const uid = "user_disp_11";
+    const subId = "sub_disp_11";
+    const payId = "pay_disp_11";
+    const dispId = "disp_11";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const evtId = "evt_disp_11_idempotent";
+    const payload = {
+      event: "payment.dispute.created",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "open" } }
+      }
+    };
+
+    const res1 = await sendWebhook(payload, evtId);
+    assert.equal(res1.status, 200);
+
+    const res2 = await sendWebhook(payload, evtId);
+    assert.equal(res2.status, 200);
+    const json2 = await res2.json();
+    assert.equal(json2.status, "already_processed");
+  });
+
+  await test("DISPUTE-12: Multiple disputes against one payment are tracked independently", async () => {
+    const uid = "user_disp_12";
+    const subId = "sub_disp_12";
+    const payId = "pay_disp_12";
+    const dispId1 = "disp_12_a";
+    const dispId2 = "disp_12_b";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      currentPeriodEnd: { timestampValue: new Date((nowSec + 86400) * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    // Dispute 1 created
+    await sendWebhook({
+      event: "payment.dispute.created",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId1, payment_id: payId, status: "open" } }
+      }
+    }, "evt_disp_12_1");
+
+    // Dispute 2 created
+    await sendWebhook({
+      event: "payment.dispute.created",
+      created_at: nowSec + 1,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId2, payment_id: payId, status: "open" } }
+      }
+    }, "evt_disp_12_2");
+
+    // Resolve Dispute 1 as WON
+    await sendWebhook({
+      event: "payment.dispute.won",
+      created_at: nowSec + 2,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId1, payment_id: payId, status: "won" } }
+      }
+    }, "evt_disp_12_3");
+
+    // Hold must still be ACTIVE because Dispute 2 remains unresolved
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, true, "Resolving one dispute must not clear hold while another is open");
+  });
+
+  await test("DISPUTE-13: Old dispute events cannot clear newer unresolved disputes", async () => {
+    const uid = "user_disp_13";
+    const subId = "sub_disp_13";
+    const payId = "pay_disp_13";
+    const dispId = "disp_13";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      disputeHold: { booleanValue: true },
+      lastEventTimestamp: { timestampValue: new Date(nowSec * 1000).toISOString() },
+      updatedAt: { timestampValue: new Date(nowSec * 1000).toISOString() }
+    });
+    mockFirestore.set(`users/${uid}/subscription_disputes/${dispId}`, {
+      status: { stringValue: "under_review" },
+      lastEventTimestamp: { timestampValue: new Date(nowSec * 1000).toISOString() }
+    });
+
+    // Send older dispute.won event
+    const res = await sendWebhook({
+      event: "payment.dispute.won",
+      created_at: nowSec - 100, // older timestamp
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "won" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.disputeHold?.booleanValue, true, "Stale dispute won event must be ignored");
+  });
+
+  await test("DISPUTE-14: Refunded subscriptions cannot be resurrected by dispute resolution", async () => {
+    const uid = "user_disp_14";
+    const subId = "sub_disp_14";
+    const payId = "pay_disp_14";
+    const dispId = "disp_14";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid } });
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "CANCELLED" },
+      subscriptionId: { stringValue: subId },
+      latestPaymentId: { stringValue: payId },
+      premium: { booleanValue: false },
+      refundedAt: { timestampValue: new Date((nowSec - 200) * 1000).toISOString() },
+      refundId: { stringValue: "rfnd_disp_14" },
+      disputeHold: { booleanValue: true },
+      updatedAt: { timestampValue: new Date((nowSec - 100) * 1000).toISOString() }
+    });
+
+    const res = await sendWebhook({
+      event: "payment.dispute.won",
+      created_at: nowSec,
+      payload: {
+        payment: { entity: { id: payId, subscription_id: subId, notes: { firebase_uid: uid } } },
+        dispute: { entity: { id: dispId, payment_id: payId, status: "won" } }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.subscriptionStatus?.stringValue, "CANCELLED");
+    assert.equal(subDoc.premium?.booleanValue, false);
+    assert.equal(subDoc.disputeHold?.booleanValue, false);
+  });
+
+  await test("DISPUTE-15: Unmapped or malformed dispute events fail safely", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Unmapped payment and missing dispute id
+    const res = await sendWebhook({
+      event: "payment.dispute.created",
+      created_at: nowSec,
+      payload: {
+        dispute: { entity: {} }
+      }
+    });
+
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.status, "ignored_missing_uid");
+  });
+
+  // -------------------------------------------------------------------------
+  // PHASE 1: Coupon Redemption Reliability & Durable Reconciliation Tests
+  // -------------------------------------------------------------------------
+
+  await test("PHASE1-01: Successful coupon redemption records user doc and increments global counter", async () => {
+    const uid = "user_p1_succ_01";
+    const subId = "sub_p1_succ_01";
+    const payId = "pay_p1_succ_01";
+    const code = "PROMO19";
+
+    // Clean initial state
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+    const usageKey = `coupon_usage/${code}`;
+    const initialCount = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+
+    const res = await recordCouponRedemption(uid, code, subId, payId, mockEnv);
+    assert.equal(res.success, true);
+    assert.equal(res.redeemed, true);
+
+    const userDoc = mockFirestore.get(`users/${uid}/coupon_redemptions/${code}`);
+    assert.ok(userDoc, "User redemption document must exist");
+    assert.equal(userDoc.couponCode?.stringValue, code);
+    assert.equal(userDoc.subscriptionId?.stringValue, subId);
+    assert.equal(userDoc.paymentId?.stringValue, payId);
+
+    const usageDoc = mockFirestore.get(usageKey);
+    assert.equal(Number(usageDoc.totalRedemptions?.integerValue), initialCount + 1);
+  });
+
+  await test("PHASE1-02: Already-redeemed matching payment returns alreadyRedeemed and does not increment usage", async () => {
+    const uid = "user_p1_match_02";
+    const subId = "sub_p1_match_02";
+    const payId = "pay_p1_match_02";
+    const code = "PROMO19";
+
+    // Clean initial state
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+
+    // First redemption
+    const res1 = await recordCouponRedemption(uid, code, subId, payId, mockEnv);
+    assert.equal(res1.success, true);
+    assert.equal(res1.redeemed, true);
+
+    const usageKey = `coupon_usage/${code}`;
+    const countAfterFirst = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+
+    // Matching retry (same payment and subscription)
+    const res2 = await recordCouponRedemption(uid, code, subId, payId, mockEnv);
+    assert.equal(res2.success, true);
+    assert.equal(res2.alreadyRedeemed, true);
+
+    const countAfterSecond = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+    assert.equal(countAfterSecond, countAfterFirst, "Global usage must not increment for matching replay");
+  });
+
+  await test("PHASE1-03: Different payment/subscription attempting to reuse the same coupon is rejected under perUserLimit", async () => {
+    const uid = "user_p1_diff_03";
+    const subId1 = "sub_p1_orig_03";
+    const payId1 = "pay_p1_orig_03";
+    const subId2 = "sub_p1_diff_03";
+    const payId2 = "pay_p1_diff_03";
+    const code = "PROMO19";
+
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+
+    // First subscription redeems coupon
+    const res1 = await recordCouponRedemption(uid, code, subId1, payId1, mockEnv);
+    assert.equal(res1.success, true);
+
+    // Second different subscription attempts to redeem same coupon
+    const res2 = await recordCouponRedemption(uid, code, subId2, payId2, mockEnv);
+    assert.equal(res2.success, false);
+    assert.equal(res2.reason, "PER_USER_LIMIT_EXCEEDED");
+    assert.equal(res2.alreadyRedeemed, true);
+    assert.equal(res2.existingSubscriptionId, subId1);
+  });
+
+  await test("PHASE1-04: Concurrent webhook and verification redemption increments global usage exactly once", async () => {
+    const uid = "user_p1_concurrent_04";
+    const subId = "sub_p1_concurrent_04";
+    const payId = "pay_p1_concurrent_04";
+    const code = "PROMO19";
+
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+    const usageKey = `coupon_usage/${code}`;
+    const initialCount = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+
+    // Fire both simultaneously
+    const [res1, res2] = await Promise.all([
+      recordCouponRedemption(uid, code, subId, payId, mockEnv),
+      recordCouponRedemption(uid, code, subId, payId, mockEnv)
+    ]);
+
+    assert.ok(res1.success);
+    assert.ok(res2.success);
+    // Exactly one must be fresh redeemed, the other alreadyRedeemed
+    assert.ok((res1.redeemed && res2.alreadyRedeemed) || (res2.redeemed && res1.alreadyRedeemed));
+
+    const finalCount = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+    assert.equal(finalCount, initialCount + 1, "Total usage must increment exactly once");
+  });
+
+  await test("PHASE1-05: Transient Firestore failure during verification preserves entitlement and sets PENDING_RETRY", async () => {
+    const uid = "user_p1_transient_verify_05";
+    const subId = "sub_p1_trans_05";
+    const payId = "pay_p1_trans_05";
+    const code = "PROMO19";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID,
+      notes: { firebase_uid: uid, coupon_code: code },
+      current_start: nowSec,
+      current_end: nowSec + 30 * 86400
+    });
+
+    mockRazorpayPayments.set(payId, {
+      id: payId,
+      status: "captured",
+      amount: 1900,
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    // Force :commit to fail with 503 transient error
+    mockFirestoreFaultInjector = (urlStr, options) => {
+      if (urlStr.includes(":commit") && options.method === "POST") {
+        return new Response(JSON.stringify({ error: "Service Unavailable" }), { status: 503 });
+      }
+      return undefined;
+    };
+
+    try {
+      const signature = computeHmacHex(`${payId}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET);
+      const token = createMockFirebaseIdToken(uid);
+      const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          subscription_id: subId,
+          payment_id: payId,
+          signature: signature
+        })
+      });
+
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      // Entitlement must be active!
+      assert.equal(body.success, true);
+      assert.equal(body.status, "ACTIVE");
+      assert.equal(body.couponRedemptionStatus, "PENDING_RETRY");
+
+      // Verify canonical subscription record in Firestore has PENDING_RETRY and ACTIVE status
+      const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+      assert.equal(subDoc.subscriptionStatus?.stringValue, "ACTIVE");
+      assert.equal(subDoc.premium?.booleanValue, true);
+      assert.equal(subDoc.couponRedemptionStatus?.stringValue, "PENDING_RETRY");
+
+      // Verify subscription_map also captured PENDING_RETRY
+      const mapDoc = mockFirestore.get(`subscription_map/${subId}`);
+      assert.equal(mapDoc.couponRedemptionStatus?.stringValue, "PENDING_RETRY");
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("PHASE1-06: Transient Firestore failure during webhook throws and releases claim to FAILED with HTTP 500", async () => {
+    const uid = "user_p1_transient_wh_06";
+    const subId = "sub_p1_wh_06";
+    const payId = "pay_p1_wh_06";
+    const eventId = `evt_p1_trans_06_${Date.now()}`;
+    const code = "PROMO19";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID,
+      notes: { firebase_uid: uid, coupon_code: code },
+      current_start: nowSec,
+      current_end: nowSec + 30 * 86400
+    });
+
+    mockRazorpayPayments.set(payId, {
+      id: payId,
+      status: "captured",
+      amount: 1900,
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    // Seed subscription mapping
+    mockFirestore.set(`subscription_map/${subId}`, {
+      firebaseUid: { stringValue: uid },
+      planId: { stringValue: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID },
+      couponCode: { stringValue: code }
+    });
+
+    // Force :commit to fail with 503
+    mockFirestoreFaultInjector = (urlStr, options) => {
+      if (urlStr.includes(":commit") && options.method === "POST") {
+        return new Response(JSON.stringify({ error: "Service Unavailable" }), { status: 503 });
+      }
+      return undefined;
+    };
+
+    try {
+      const res = await sendWebhook({
+        event: "subscription.activated",
+        created_at: nowSec,
+        payload: {
+          subscription: {
+            entity: {
+              id: subId,
+              status: "active",
+              plan_id: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID,
+              notes: { firebase_uid: uid, coupon_code: code },
+              current_start: nowSec,
+              current_end: nowSec + 30 * 86400
+            }
+          },
+          payment: {
+            entity: {
+              id: payId,
+              status: "captured",
+              amount: 1900,
+              notes: { firebase_uid: uid }
+            }
+          }
+        }
+      }, eventId);
+
+      // Must return HTTP 500 so Razorpay retries
+      assert.equal(res.status, 500);
+
+      // Verify the webhook event state was marked FAILED with leaseExpiresAtMs = 0
+      const eventDoc = mockFirestore.get(`razorpay_events/${eventId}`);
+      assert.equal(eventDoc.processingStatus?.stringValue, "FAILED");
+      assert.equal(eventDoc.leaseExpiresAtMs?.integerValue, "0");
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("PHASE1-07: Webhook retry after FAILED claim re-leases the event and succeeds into COMPLETED", async () => {
+    const uid = "user_p1_wh_retry_07";
+    const subId = "sub_p1_wh_07";
+    const payId = "pay_p1_wh_07";
+    const eventId = `evt_p1_retry_07_${Date.now()}`;
+    const code = "PROMO19";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID,
+      notes: { firebase_uid: uid, coupon_code: code },
+      current_start: nowSec,
+      current_end: nowSec + 30 * 86400
+    });
+
+    mockRazorpayPayments.set(payId, {
+      id: payId,
+      status: "captured",
+      amount: 1900,
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    // Seed prior FAILED webhook event claim
+    mockFirestore.set(`razorpay_events/${eventId}`, {
+      eventId: { stringValue: eventId },
+      processingStatus: { stringValue: "FAILED" },
+      leaseExpiresAtMs: { integerValue: "0" },
+      attemptCount: { integerValue: "1" }
+    });
+    mockDocUpdateTimes.set(`razorpay_events/${eventId}`, new Date().toISOString());
+
+    // Send retry delivery
+    const res = await sendWebhook({
+      event: "subscription.activated",
+      created_at: nowSec,
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            status: "active",
+            plan_id: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID,
+            notes: { firebase_uid: uid, coupon_code: code },
+            current_start: nowSec,
+            current_end: nowSec + 30 * 86400
+          }
+        },
+        payment: {
+          entity: {
+            id: payId,
+            status: "captured",
+            amount: 1900,
+            notes: { firebase_uid: uid }
+          }
+        }
+      }
+    }, eventId);
+
+    assert.equal(res.status, 200);
+
+    // Verify event is now COMPLETED
+    const eventDoc = mockFirestore.get(`razorpay_events/${eventId}`);
+    assert.equal(eventDoc.processingStatus?.stringValue, "COMPLETED");
+
+    // Verify redemption confirmed
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+  });
+
+  await test("PHASE1-08: Scheduled reconciliation of PENDING_RETRY commits redemption and updates CONFIRMED", async () => {
+    const uid = "user_p1_sched_08";
+    const subId = "sub_p1_sched_08";
+    const payId = "pay_p1_sched_08";
+    const code = "PROMOYEAR";
+    const nowIso = new Date().toISOString();
+
+    // Clean state
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+
+    // Seed canonical subscription with PENDING_RETRY
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionId: { stringValue: subId },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      planId: { stringValue: mockEnv.RAZORPAY_PROMOTIONAL_YEARLY_PLAN_ID },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: payId },
+      couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+      updatedAt: { timestampValue: nowIso }
+    });
+
+    // Seed subscription_map entry with PENDING_RETRY
+    mockFirestore.set(`subscription_map/${subId}`, {
+      firebaseUid: { stringValue: uid },
+      planId: { stringValue: mockEnv.RAZORPAY_PROMOTIONAL_YEARLY_PLAN_ID },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: payId },
+      couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+      redemptionAttempts: { integerValue: "1" }
+    });
+
+    // Run scheduled reconciliation sweep
+    const sweepRes = await reconcilePendingCouponRedemptions(mockEnv, 10);
+    assert.equal(sweepRes.success, true);
+    assert.ok(sweepRes.reconciledCount >= 1);
+
+    // Verify canonical sub is now CONFIRMED
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+
+    // Verify subscription_map is now CONFIRMED
+    const mapDoc = mockFirestore.get(`subscription_map/${subId}`);
+    assert.equal(mapDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+
+    // Verify user redemption doc exists
+    const userDoc = mockFirestore.get(`users/${uid}/coupon_redemptions/${code}`);
+    assert.ok(userDoc);
+  });
+
+  await test("PHASE1-09: Scheduled reconciliation retry after Firestore failure increments attempt count and preserves PENDING_RETRY", async () => {
+    const uid = "user_p1_sched_fail_09";
+    const subId = "sub_p1_sched_fail_09";
+    const payId = "pay_p1_sched_fail_09";
+    const code = "PROMO19";
+    const nowIso = new Date().toISOString();
+
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionId: { stringValue: subId },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: payId },
+      couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+      couponRedemptionAttempts: { integerValue: "1" }
+    });
+
+    mockFirestore.set(`subscription_map/${subId}`, {
+      firebaseUid: { stringValue: uid },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: payId },
+      couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+      redemptionAttempts: { integerValue: "1" }
+    });
+
+    // Force commit failure during sweep
+    mockFirestoreFaultInjector = (urlStr, options) => {
+      if (urlStr.includes(":commit") && options.method === "POST") {
+        return new Response(JSON.stringify({ error: "Internal Error" }), { status: 500 });
+      }
+      return undefined;
+    };
+
+    try {
+      const sweepRes = await reconcilePendingCouponRedemptions(mockEnv, 10);
+      assert.equal(sweepRes.success, true);
+
+      // Verify attempts incremented to 2 and status remains PENDING_RETRY
+      const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+      assert.equal(subDoc.couponRedemptionStatus?.stringValue, "PENDING_RETRY");
+      assert.equal(subDoc.couponRedemptionAttempts?.integerValue, "2");
+
+      const mapDoc = mockFirestore.get(`subscription_map/${subId}`);
+      assert.equal(mapDoc.redemptionAttempts?.integerValue, "2");
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("PHASE1-10: One failed record in scheduled sweep does not block subsequent records", async () => {
+    const uid1 = "user_p1_sweep_block1";
+    const subId1 = "sub_p1_sweep_block1";
+    const uid2 = "user_p1_sweep_block2";
+    const subId2 = "sub_p1_sweep_block2";
+    const code = "PROMO19";
+
+    // Setup Record 1 with missing canonical subscription (causes individual error)
+    mockFirestore.delete(`users/${uid1}/subscription/status`);
+    mockFirestore.set(`subscription_map/${subId1}`, {
+      firebaseUid: { stringValue: uid1 },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: "pay_1" },
+      couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+      redemptionAttempts: { integerValue: "1" }
+    });
+
+    // Setup Record 2 with valid subscription
+    mockFirestore.delete(`users/${uid2}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid2}/coupon_redemptions/${code}`);
+    mockFirestore.set(`users/${uid2}/subscription/status`, {
+      subscriptionId: { stringValue: subId2 },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: "pay_2" },
+      couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+      redemptionAttempts: { integerValue: "1" }
+    });
+    mockFirestore.set(`subscription_map/${subId2}`, {
+      firebaseUid: { stringValue: uid2 },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: "pay_2" },
+      couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+      redemptionAttempts: { integerValue: "1" }
+    });
+
+    const sweepRes = await reconcilePendingCouponRedemptions(mockEnv, 10);
+    assert.equal(sweepRes.success, true);
+    // Record 2 must have succeeded despite Record 1 missing canonical doc
+    const subDoc2 = mockFirestore.get(`users/${uid2}/subscription/status`);
+    assert.equal(subDoc2.couponRedemptionStatus?.stringValue, "CONFIRMED");
+  });
+
+  await test("PHASE1-11: Subscription entitlement and billing fields remain unchanged after redemption confirmation", async () => {
+    const uid = "user_p1_fields_untouched_11";
+    const subId = "sub_p1_fields_11";
+    const payId = "pay_p1_fields_11";
+    const code = "PROMO19";
+    const futureDate = "2027-01-01T00:00:00.000Z";
+
+    // Establish complete subscription status
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionId: { stringValue: subId },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      planId: { stringValue: "plan_custom_unaffected" },
+      currentPeriodEnd: { timestampValue: futureDate },
+      cancelAtPeriodEnd: { booleanValue: false },
+      customSpecialMetadata: { stringValue: "MUST_NOT_BE_ERASED" },
+      couponCode: { stringValue: code },
+      couponRedemptionStatus: { stringValue: "PENDING" }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/subscription/status`, new Date().toISOString());
+
+    // Execute outcome process
+    const res = await processCouponRedemptionOutcome(uid, code, subId, payId, mockEnv, false);
+    assert.equal(res.success, true);
+    assert.equal(res.status, "CONFIRMED");
+
+    // Verify all preexisting entitlement and custom fields are strictly preserved
+    const afterDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(afterDoc.subscriptionStatus?.stringValue, "ACTIVE");
+    assert.equal(afterDoc.premium?.booleanValue, true);
+    assert.equal(afterDoc.planId?.stringValue, "plan_custom_unaffected");
+    assert.equal(afterDoc.currentPeriodEnd?.timestampValue, futureDate);
+    assert.equal(afterDoc.cancelAtPeriodEnd?.booleanValue, false);
+    assert.equal(afterDoc.customSpecialMetadata?.stringValue, "MUST_NOT_BE_ERASED");
+    assert.equal(afterDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+  });
+
+  await test("PHASE1-12: Existing unlimited coupon behavior (maxRedemptions = 0) remains unchanged", async () => {
+    // Verify registry config
+    assert.equal(COUPONS.PROMO19.maxRedemptions, 0);
+    assert.equal(COUPONS.PROMOYEAR.maxRedemptions, 0);
+
+    const user1 = "user_p1_unlimited_01";
+    const user2 = "user_p1_unlimited_02";
+    const code = "PROMO19";
+
+    // Clean user docs
+    mockFirestore.delete(`users/${user1}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${user1}/coupon_redemptions/${code}`);
+    mockFirestore.delete(`users/${user2}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${user2}/coupon_redemptions/${code}`);
+
+    const res1 = await recordCouponRedemption(user1, code, "sub_1", "pay_1", mockEnv);
+    const res2 = await recordCouponRedemption(user2, code, "sub_2", "pay_2", mockEnv);
+
+    assert.equal(res1.success, true);
+    assert.equal(res1.redeemed, true);
+    assert.equal(res2.success, true);
+    assert.equal(res2.redeemed, true);
+  });
+
+  // -------------------------------------------------------------------------
+  // PHASE 1 FIX REGRESSION TESTS (Audit Verification)
+  // -------------------------------------------------------------------------
+
+  await test("FIX1-01 & FIX1-02: Same subscription ID with different recurring payment ID returns alreadyRedeemed and does not increment usage", async () => {
+    const uid = "user_fix1_renew_01";
+    const subId = "sub_fix1_renew_01";
+    const initialPayId = "pay_fix1_intro_01";
+    const renewalPayId = "pay_fix1_renewal_02";
+    const code = "PROMO19";
+
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+    const usageKey = `coupon_usage/${code}`;
+    const countBefore = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+
+    // Initial cycle redemption
+    const res1 = await recordCouponRedemption(uid, code, subId, initialPayId, mockEnv);
+    assert.equal(res1.success, true);
+    assert.equal(res1.redeemed, true);
+
+    const countAfterInitial = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+    assert.equal(countAfterInitial, countBefore + 1);
+
+    // Renewal cycle: same subId, new paymentId
+    const res2 = await recordCouponRedemption(uid, code, subId, renewalPayId, mockEnv);
+    assert.equal(res2.success, true);
+    assert.equal(res2.alreadyRedeemed, true);
+    assert.equal(res2.reason, undefined);
+
+    // Total redemptions must NOT increment on recurring renewal
+    const countAfterRenewal = Number(mockFirestore.get(usageKey)?.totalRedemptions?.integerValue || 0);
+    assert.equal(countAfterRenewal, countAfterInitial, "Usage counter must not increment for subscription renewal");
+  });
+
+  await test("FIX1-03: Different subscription ID with matching payment ID is rejected under perUserLimit", async () => {
+    const uid = "user_fix1_sub_mismatch_03";
+    const originalSubId = "sub_fix1_orig_03";
+    const newSubId = "sub_fix1_different_03";
+    const sharedPayId = "pay_fix1_shared_03";
+    const code = "PROMO19";
+
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+
+    // Initial subscription redeems coupon
+    const res1 = await recordCouponRedemption(uid, code, originalSubId, sharedPayId, mockEnv);
+    assert.equal(res1.success, true);
+
+    // Different subscription attempting to use the coupon (even with same payment ID)
+    const res2 = await recordCouponRedemption(uid, code, newSubId, sharedPayId, mockEnv);
+    assert.equal(res2.success, false);
+    assert.equal(res2.reason, "PER_USER_LIMIT_EXCEEDED");
+    assert.equal(res2.existingSubscriptionId, originalSubId);
+  });
+
+  await test("FIX1-04: Missing or empty subscription/payment identifiers cannot bypass per-user limit", async () => {
+    // 1. Direct unit verification of identity logic
+    assert.equal(isSameCouponRedemption("", "pay_1", "", "pay_2"), false);
+    assert.equal(isSameCouponRedemption("sub_1", "", "", "pay_1"), false);
+    assert.equal(isSameCouponRedemption("", "", "", ""), false);
+    assert.equal(isSameCouponRedemption("sub_1", "", "sub_1", ""), true);
+    assert.equal(isSameCouponRedemption("", "pay_1", "", "pay_1"), true);
+    assert.equal(isSameCouponRedemption("sub_1", "pay_1", "sub_2", "pay_1"), false);
+
+    // 2. Integration verification via recordCouponRedemption with empty stored IDs
+    const uid = "user_fix1_empty_ids_04";
+    const code = "PROMO19";
+    mockFirestore.set(`users/${uid}/coupon_redemptions/${code}`, {
+      couponCode: { stringValue: code },
+      subscriptionId: { stringValue: "" },
+      paymentId: { stringValue: "" }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/coupon_redemptions/${code}`, new Date().toISOString());
+
+    // Incoming new subscription must NOT bypass per-user limit
+    const res = await recordCouponRedemption(uid, code, "sub_new_04", "pay_new_04", mockEnv);
+    assert.equal(res.success, false);
+    assert.equal(res.reason, "PER_USER_LIMIT_EXCEEDED");
+  });
+
+  await test("FIX1-05: Exact duplicate webhook remains idempotent", async () => {
+    const uid = "user_fix1_dup_wh_05";
+    const subId = "sub_fix1_dup_05";
+    const payId = "pay_fix1_dup_05";
+    const code = "PROMOYEAR";
+
+    mockFirestore.delete(`users/${uid}/coupon_redemptions/${code}`);
+    mockDocUpdateTimes.delete(`users/${uid}/coupon_redemptions/${code}`);
+
+    const res1 = await recordCouponRedemption(uid, code, subId, payId, mockEnv);
+    assert.equal(res1.success, true);
+    assert.equal(res1.redeemed, true);
+
+    const res2 = await recordCouponRedemption(uid, code, subId, payId, mockEnv);
+    assert.equal(res2.success, true);
+    assert.equal(res2.alreadyRedeemed, true);
+  });
+
+  await test("FIX1-06: OCC conflict path uses corrected identity logic for renewal payments", async () => {
+    const uid = "user_fix1_occ_renew_06";
+    const subId = "sub_fix1_occ_06";
+    const initialPayId = "pay_fix1_occ_intro_06";
+    const renewalPayId = "pay_fix1_occ_renewal_06";
+    const code = "PROMO19";
+
+    // Seed existing redemption with initial payment
+    mockFirestore.set(`users/${uid}/coupon_redemptions/${code}`, {
+      couponCode: { stringValue: code },
+      subscriptionId: { stringValue: subId },
+      paymentId: { stringValue: initialPayId }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/coupon_redemptions/${code}`, new Date().toISOString());
+
+    // Inject 412 on first commit to force execution into OCC conflict branch
+    let commitCount = 0;
+    mockFirestoreFaultInjector = async (urlStr, options) => {
+      if (urlStr.includes(":commit") && options.method === "POST") {
+        commitCount++;
+        return new Response(JSON.stringify({ error: "Precondition Failed" }), { status: 412 });
+      }
+      return undefined;
+    };
+
+    try {
+      const res = await recordCouponRedemption(uid, code, subId, renewalPayId, mockEnv);
+      // In OCC conflict branch, checkUser must see same subId and return alreadyRedeemed
+      assert.equal(res.success, true);
+      assert.equal(res.alreadyRedeemed, true);
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("FIX1-07: Delayed transient failure cannot overwrite an already-confirmed canonical status", async () => {
+    const uid = "user_fix1_stale_transient_07";
+    const subId = "sub_fix1_stale_07";
+    const payId = "pay_fix1_stale_07";
+    const code = "PROMO19";
+    const nowIso = new Date().toISOString();
+
+    // Canonical subscription is ALREADY CONFIRMED by competing thread
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionId: { stringValue: subId },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      planId: { stringValue: "plan_monthly" },
+      couponCode: { stringValue: code },
+      latestPaymentId: { stringValue: payId },
+      couponRedemptionStatus: { stringValue: "CONFIRMED" },
+      couponRedeemedAt: { timestampValue: nowIso },
+      updatedAt: { timestampValue: nowIso }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/subscription/status`, nowIso);
+
+    // Stale thread receives a transient commit failure
+    mockFirestoreFaultInjector = (urlStr, options) => {
+      if (urlStr.includes(":commit") && options.method === "POST") {
+        return new Response(JSON.stringify({ error: "Service Unavailable" }), { status: 503 });
+      }
+      return undefined;
+    };
+
+    try {
+      const outcome = await processCouponRedemptionOutcome(uid, code, subId, payId, mockEnv, false);
+      assert.equal(outcome.success, true);
+      assert.equal(outcome.status, "CONFIRMED");
+      assert.equal(outcome.preservedConfirmed, true);
+
+      // Verify canonical status was strictly preserved and NOT overwritten to PENDING_RETRY
+      const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+      assert.equal(subDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+
+      // Verify subscription_map is also synced to CONFIRMED
+      const mapDoc = mockFirestore.get(`subscription_map/${subId}`);
+      assert.equal(mapDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("FIX1-08: Concurrency OCC race where confirmation occurs between read and write is safely caught", async () => {
+    const uid = "user_fix1_occ_race_08";
+    const subId = "sub_fix1_occ_08";
+    const payId = "pay_fix1_occ_08";
+    const code = "PROMO19";
+    const t1 = "2026-11-20T10:00:00.000000Z";
+    const t2 = "2026-11-20T10:00:01.000000Z";
+
+    // Initially status is PENDING at updateTime T1
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionId: { stringValue: subId },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      couponCode: { stringValue: code },
+      couponRedemptionStatus: { stringValue: "PENDING" },
+      updatedAt: { timestampValue: t1 }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/subscription/status`, t1);
+
+    // Fail :commit to trigger transient failure handling
+    // When PATCH with expectedUpdateTime T1 arrives, advance document to CONFIRMED at T2 and return 412
+    let raceSimulated = false;
+    mockFirestoreFaultInjector = (urlStr, options) => {
+      if (urlStr.includes(":commit") && options.method === "POST") {
+        return new Response(JSON.stringify({ error: "Service Unavailable" }), { status: 503 });
+      }
+      if (options.method === "PATCH" && urlStr.includes(`users/${uid}/subscription/status`) && !raceSimulated) {
+        raceSimulated = true;
+        // Competing thread confirms redemption right now
+        mockFirestore.set(`users/${uid}/subscription/status`, {
+          subscriptionId: { stringValue: subId },
+          subscriptionStatus: { stringValue: "ACTIVE" },
+          premium: { booleanValue: true },
+          couponCode: { stringValue: code },
+          couponRedemptionStatus: { stringValue: "CONFIRMED" },
+          updatedAt: { timestampValue: t2 }
+        });
+        mockDocUpdateTimes.set(`users/${uid}/subscription/status`, t2);
+        return new Response(JSON.stringify({ error: "Precondition Failed" }), { status: 412 });
+      }
+      return undefined;
+    };
+
+    try {
+      const outcome = await processCouponRedemptionOutcome(uid, code, subId, payId, mockEnv, false);
+      assert.equal(outcome.status, "CONFIRMED");
+      assert.equal(outcome.preservedConfirmed, true);
+
+      // Verify canonical status was NOT downgraded to PENDING_RETRY
+      const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+      assert.equal(subDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("FIX1-09: A genuine transient failure without competing confirmation still sets PENDING_RETRY", async () => {
+    const uid = "user_fix1_genuine_transient_09";
+    const subId = "sub_fix1_trans_09";
+    const payId = "pay_fix1_trans_09";
+    const code = "PROMO19";
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionId: { stringValue: subId },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      couponCode: { stringValue: code },
+      couponRedemptionStatus: { stringValue: "PENDING" }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/subscription/status`, new Date().toISOString());
+
+    mockFirestoreFaultInjector = (urlStr, options) => {
+      if (urlStr.includes(":commit") && options.method === "POST") {
+        return new Response(JSON.stringify({ error: "Service Unavailable" }), { status: 503 });
+      }
+      return undefined;
+    };
+
+    try {
+      const outcome = await processCouponRedemptionOutcome(uid, code, subId, payId, mockEnv, false);
+      assert.equal(outcome.success, false);
+      assert.equal(outcome.status, "PENDING_RETRY");
+      assert.equal(outcome.transient, true);
+
+      const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+      assert.equal(subDoc.couponRedemptionStatus?.stringValue, "PENDING_RETRY");
+
+      const mapDoc = mockFirestore.get(`subscription_map/${subId}`);
+      assert.equal(mapDoc.couponRedemptionStatus?.stringValue, "PENDING_RETRY");
+    } finally {
+      mockFirestoreFaultInjector = null;
+    }
+  });
+
+  await test("FIX1-10: subscription_map and canonical status remain consistent and entitlement fields unchanged", async () => {
+    const uid = "user_fix1_fields_intact_10";
+    const subId = "sub_fix1_fields_10";
+    const payId = "pay_fix1_fields_10";
+    const code = "PROMOYEAR";
+    const futureDate = "2027-06-01T00:00:00.000Z";
+
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionId: { stringValue: subId },
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      premium: { booleanValue: true },
+      planId: { stringValue: "plan_custom_preserve" },
+      currentPeriodEnd: { timestampValue: futureDate },
+      cancelAtPeriodEnd: { booleanValue: false },
+      couponCode: { stringValue: code },
+      couponRedemptionStatus: { stringValue: "PENDING" }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/subscription/status`, new Date().toISOString());
+
+    const outcome = await processCouponRedemptionOutcome(uid, code, subId, payId, mockEnv, false);
+    assert.equal(outcome.success, true);
+    assert.equal(outcome.status, "CONFIRMED");
+
+    const subDoc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(subDoc.subscriptionStatus?.stringValue, "ACTIVE");
+    assert.equal(subDoc.premium?.booleanValue, true);
+    assert.equal(subDoc.planId?.stringValue, "plan_custom_preserve");
+    assert.equal(subDoc.currentPeriodEnd?.timestampValue, futureDate);
+    assert.equal(subDoc.cancelAtPeriodEnd?.booleanValue, false);
+    assert.equal(subDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+
+    const mapDoc = mockFirestore.get(`subscription_map/${subId}`);
+    assert.equal(mapDoc.couponRedemptionStatus?.stringValue, "CONFIRMED");
+  });
+
+  // -------------------------------------------------------------------------
+  // PERMANENT TRIAL ELIGIBILITY & CANCELLATION HARDENING TESTS
+  // -------------------------------------------------------------------------
+  await test("TRIAL-ENFORCE-01: First-time account receives ₹2 intro trial offer in create-subscription", async () => {
+    const uid = "user_trial_fresh_1";
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`
+      },
+      body: JSON.stringify({ planId: "plan_monthly" })
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.isIntroductory, true);
+    assert.equal(body.amount, 200); // ₹2 intro trial
+  });
+
+  await test("TRIAL-ENFORCE-02: User with existing trial_registry consumes trial and receives regular monthly price", async () => {
+    const uid = "user_trial_consumed_monthly";
+    mockFirestore.set(`trial_registry/${uid}`, {
+      trialConsumed: { booleanValue: true },
+      claimedAt: { timestampValue: new Date(Date.now() - 30 * 86400 * 1000).toISOString() }
+    });
+
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`
+      },
+      body: JSON.stringify({ planId: "plan_monthly" })
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.isIntroductory, false);
+    assert.equal(body.amount, 3900); // Regular ₹39/mo
+  });
+
+  await test("TRIAL-ENFORCE-03: User with consumed trial requesting yearly receives standard yearly plan without trial", async () => {
+    const uid = "user_trial_consumed_yearly";
+    mockFirestore.set(`trial_registry/${uid}`, {
+      trialConsumed: { booleanValue: true },
+      trialEnd: { timestampValue: new Date(Date.now() - 50 * 86400 * 1000).toISOString() }
+    });
+
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`
+      },
+      body: JSON.stringify({ planId: "plan_yearly" })
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.isIntroductory, false);
+    assert.equal(body.amount, 34900); // Standard ₹349/year
+  });
+
+  await test("TRIAL-ENFORCE-04: Trial-consumed user attempting to verify ₹2 intro payment on new sub is rejected 403", async () => {
+    const uid = "user_trial_abuser_blocked";
+    const subId = "sub_trial_abuse_999";
+    const payId = "pay_trial_abuse_999";
+
+    // Mark trial consumed in registry
+    mockFirestore.set(`trial_registry/${uid}`, {
+      trialConsumed: { booleanValue: true },
+      claimedAt: { timestampValue: new Date(Date.now() - 100 * 86400 * 1000).toISOString() }
+    });
+
+    mockRazorpaySubscriptions.set(subId, {
+      id: subId,
+      status: "active",
+      plan_id: mockEnv.RAZORPAY_PLAN_ID,
+      notes: { firebase_uid: uid }
+    });
+
+    mockRazorpayPayments.set(payId, {
+      id: payId,
+      status: "captured",
+      amount: 200, // Attempting ₹2 trial
+      currency: "INR",
+      notes: { firebase_uid: uid }
+    });
+
+    const secret = mockEnv.RAZORPAY_KEY_SECRET;
+    const signature = crypto.createHmac("sha256", secret).update(`${payId}|${subId}`).digest("hex");
+
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        subscription_id: subId,
+        payment_id: payId,
+        signature: signature
+      })
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.code, "TRIAL_ALREADY_CONSUMED");
+  });
+
+  await test("CANCEL-IDEMPOTENT-01: Subsequent cancellation request is idempotent and returns 200", async () => {
+    const uid = "user_cancel_idempotent";
+    const subId = "sub_cancel_idem_123";
+    const periodEndMs = Date.now() + 20 * 86400 * 1000;
+
+    // Subscription already scheduled for cancellation
+    mockFirestore.set(`users/${uid}/subscription/status`, {
+      subscriptionStatus: { stringValue: "ACTIVE" },
+      subscriptionId: { stringValue: subId },
+      cancelAtPeriodEnd: { booleanValue: true },
+      currentPeriodEnd: { timestampValue: new Date(periodEndMs).toISOString() },
+      premium: { booleanValue: true }
+    });
+
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/cancel-subscription", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`
+      }
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.cancelAtPeriodEnd, true);
+  });
+
+  await test("SUB-REG-01: Monthly subscription with coupon (trial consumed) uses promotional plan and offer_id", async () => {
+    const uid = "user_sub_reg_01";
+    mockFirestore.set(`trial_registry/${uid}`, {
+      trialConsumed: { booleanValue: true }
+    });
+    let capturedPayload = null;
+    mockRazorpayFaultInjector = (urlStr, options) => {
+      if (urlStr === "https://api.razorpay.com/v1/subscriptions" && options.method === "POST") {
+        capturedPayload = JSON.parse(options.body);
+      }
+      return undefined;
+    };
+    try {
+      const token = createMockFirebaseIdToken(uid);
+      const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ planId: "plan_monthly", couponCode: "PROMO19" })
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      assert.ok(capturedPayload, "Must call Razorpay /v1/subscriptions");
+      assert.equal(capturedPayload.plan_id, mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID);
+      assert.equal(capturedPayload.total_count, 120);
+      assert.equal(capturedPayload.start_at, undefined);
+      assert.equal(capturedPayload.addons, undefined);
+    } finally {
+      mockRazorpayFaultInjector = null;
+    }
+  });
+
+  await test("SUB-REG-02: Monthly subscription without coupon (trial consumed) uses standard plan and no offer_id", async () => {
+    const uid = "user_sub_reg_02";
+    mockFirestore.set(`trial_registry/${uid}`, {
+      trialConsumed: { booleanValue: true }
+    });
+    let capturedPayload = null;
+    mockRazorpayFaultInjector = (urlStr, options) => {
+      if (urlStr === "https://api.razorpay.com/v1/subscriptions" && options.method === "POST") {
+        capturedPayload = JSON.parse(options.body);
+      }
+      return undefined;
+    };
+    try {
+      const token = createMockFirebaseIdToken(uid);
+      const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ planId: "plan_monthly" })
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      assert.ok(capturedPayload, "Must call Razorpay /v1/subscriptions");
+      assert.equal(capturedPayload.plan_id, mockEnv.RAZORPAY_PLAN_ID);
+      assert.equal(capturedPayload.offer_id, undefined);
+      assert.equal(capturedPayload.start_at, undefined);
+    } finally {
+      mockRazorpayFaultInjector = null;
+    }
+  });
+
+  await test("SUB-REG-03: Monthly subscription with introductory trial (no coupon) includes start_at and ₹2 addon", async () => {
+    const uid = "user_sub_reg_03";
+    let capturedPayload = null;
+    mockRazorpayFaultInjector = (urlStr, options) => {
+      if (urlStr === "https://api.razorpay.com/v1/subscriptions" && options.method === "POST") {
+        capturedPayload = JSON.parse(options.body);
+      }
+      return undefined;
+    };
+    try {
+      const token = createMockFirebaseIdToken(uid);
+      const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ planId: "plan_monthly" })
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      assert.ok(capturedPayload, "Must call Razorpay /v1/subscriptions");
+      assert.equal(capturedPayload.plan_id, mockEnv.RAZORPAY_PLAN_ID);
+      assert.ok(typeof capturedPayload.start_at === "number", "Must set start_at for 7-day trial");
+      assert.equal(capturedPayload.addons?.[0]?.item?.amount, 200);
+      assert.equal(capturedPayload.offer_id, undefined);
+    } finally {
+      mockRazorpayFaultInjector = null;
+    }
+  });
+
+  await test("SUB-REG-04: Monthly subscription with coupon and introductory trial includes promotional plan, start_at, and ₹2 addon", async () => {
+    const uid = "user_sub_reg_04";
+    let capturedPayload = null;
+    mockRazorpayFaultInjector = (urlStr, options) => {
+      if (urlStr === "https://api.razorpay.com/v1/subscriptions" && options.method === "POST") {
+        capturedPayload = JSON.parse(options.body);
+      }
+      return undefined;
+    };
+    try {
+      const token = createMockFirebaseIdToken(uid);
+      const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ planId: "plan_monthly", couponCode: "PROMO19" })
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      assert.ok(capturedPayload, "Must call Razorpay /v1/subscriptions");
+      assert.equal(capturedPayload.plan_id, mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID);
+      assert.ok(typeof capturedPayload.start_at === "number", "Must set start_at for 7-day trial");
+      assert.equal(capturedPayload.addons?.[0]?.item?.amount, 200);
+    } finally {
+      mockRazorpayFaultInjector = null;
+    }
+  });
+
+  await test("SUB-REG-05: Yearly subscription with coupon uses promotional yearly plan without offer_id", async () => {
+    const uid = "user_sub_reg_05";
+    let capturedPayload = null;
+    mockRazorpayFaultInjector = (urlStr, options) => {
+      if (urlStr === "https://api.razorpay.com/v1/subscriptions" && options.method === "POST") {
+        capturedPayload = JSON.parse(options.body);
+      }
+      return undefined;
+    };
+    try {
+      const token = createMockFirebaseIdToken(uid);
+      const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ planId: "plan_yearly", couponCode: "PROMOYEAR" })
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 200);
+      assert.ok(capturedPayload, "Must call Razorpay /v1/subscriptions");
+      assert.equal(capturedPayload.plan_id, mockEnv.RAZORPAY_PROMOTIONAL_YEARLY_PLAN_ID || "plan_yearly_promo_249");
+      assert.equal(capturedPayload.total_count, 10);
+      assert.equal(capturedPayload.offer_id, undefined);
+    } finally {
+      mockRazorpayFaultInjector = null;
+    }
+  });
+
+  await test("SUB-REG-06: Invalid or expired coupon is rejected with 400 before calling Razorpay", async () => {
+    const uid = "user_sub_reg_06";
+    let razorpayCalled = false;
+    mockRazorpayFaultInjector = () => {
+      razorpayCalled = true;
+      return undefined;
+    };
+    try {
+      const token = createMockFirebaseIdToken(uid);
+      const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ planId: "plan_monthly", couponCode: "INVALID_CODE_999" })
+      });
+      const res = await worker.fetch(req, mockEnv, {});
+      assert.equal(res.status, 400);
+      assert.equal(razorpayCalled, false, "Must not call Razorpay when coupon is invalid");
+    } finally {
+      mockRazorpayFaultInjector = null;
+    }
+  });
+
+  await test("SUB-REG-07: Yearly planId records planType 'yearly' in coupon_redemptions without body.planType", async () => {
+    const uid = "user_sub_reg_07";
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+      body: JSON.stringify({ planId: "plan_yearly", couponCode: "PROMOYEAR" })
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const redemptionEntry = Array.from(mockFirestore.entries()).find(
+      ([k, v]) => k.startsWith("coupon_redemptions/") && v.subscriptionId?.stringValue === body.subscriptionId
+    );
+    assert.ok(redemptionEntry, "Coupon redemption initiation doc must be created");
+    assert.equal(redemptionEntry[1].originalPrice?.integerValue, "34900", "yearly originalPrice must be 34900");
+    assert.equal(redemptionEntry[1].discountedPrice?.integerValue, "24900", "yearly discountedPrice must be 24900");
+  });
+
+  await test("SUB-REG-08: Monthly planId records planType 'monthly' in coupon_redemptions without body.planType", async () => {
+    const uid = "user_sub_reg_08";
+    const token = createMockFirebaseIdToken(uid);
+    const req = new Request("https://refocus.workers.dev/api/create-subscription", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+      body: JSON.stringify({ planId: "plan_monthly", couponCode: "PROMO19" })
+    });
+    const res = await worker.fetch(req, mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const redemptionEntry = Array.from(mockFirestore.entries()).find(
+      ([k, v]) => k.startsWith("coupon_redemptions/") && v.subscriptionId?.stringValue === body.subscriptionId
+    );
+    assert.ok(redemptionEntry, "Coupon redemption initiation doc must be created");
+    assert.equal(redemptionEntry[1].originalPrice?.integerValue, "3900", "monthly originalPrice must be 3900");
+    assert.equal(redemptionEntry[1].discountedPrice?.integerValue, "1900", "monthly discountedPrice must be 1900");
+  });
+
+  // -------------------------------------------------------------------------
+  // F-009 SECURITY REMEDIATION: Restore backupId authorization & path validation
+  // -------------------------------------------------------------------------
+  // Realistic IDs: server-generated `${istDate}_${fencingToken}_req_<uuid>` and
+  // Firebase-style 28-char UIDs. The mock Firestore resolves request paths via
+  // new URL(...).pathname, exactly like real fetch(), so "../" traversal is
+  // normalised here the same way it would be in production.
+  const f009RealisticBackupId = () => `${getIstDateString(Date.now() - 2 * 86400000)}_1_req_${crypto.randomUUID()}`;
+  const f009Uid = (label) => `F009${label}`.padEnd(28, "x").slice(0, 28);
+
+  function f009SeedCommittedSnapshot(uid, backupId, recordCount, monthTag = "03") {
+    const nowMs = Date.now();
+    mockFirestore.set(`users/${uid}/backup_snapshots/${backupId}`, {
+      backupId: { stringValue: backupId },
+      status: { stringValue: "COMMITTED" }
+    });
+    mockFirestore.set(`users/${uid}/backup_manifests/${backupId}`, {
+      backupId: { stringValue: backupId },
+      status: { stringValue: "COMMITTED" },
+      recordCount: { integerValue: String(recordCount) },
+      defaultDailyLimit: { integerValue: "30" },
+      committedAtMs: { integerValue: nowMs.toString() },
+      activeRestorePinCount: { integerValue: "0" }
+    });
+    mockDocUpdateTimes.set(`users/${uid}/backup_manifests/${backupId}`, new Date(nowMs).toISOString());
+    mockFirestore.set(`users/${uid}/backup/status`, {
+      activeBackupId: { stringValue: backupId },
+      status: { stringValue: "COMMITTED" }
+    });
+    for (let i = 0; i < recordCount; i++) {
+      const dStr = `2024-${monthTag}-${String(i + 1).padStart(3, "0")}`;
+      mockFirestore.set(`users/${uid}/backup_snapshots/${backupId}/daily_data/${dStr}`, {
+        dateString: { stringValue: dStr },
+        totalReelsCount: { integerValue: String(i + 1) },
+        count: { integerValue: String(i + 1) }
+      });
+    }
+  }
+
+  async function f009StartRestore(token, idempotencyKey, backupId, ip) {
+    return worker.fetch(new Request("https://refocus.workers.dev/api/restore", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json", "CF-Connecting-IP": ip },
+      body: JSON.stringify(backupId ? { idempotencyKey, backupId } : { idempotencyKey })
+    }), mockEnv);
+  }
+
+  // rawQueryBackupId is inserted verbatim (already percent-encoded where intended)
+  async function f009GetChunk(token, idempotencyKey, rawQueryBackupId, chunkIndex, ip) {
+    const url = `https://refocus.workers.dev/api/restore/chunk?idempotencyKey=${encodeURIComponent(idempotencyKey)}&backupId=${rawQueryBackupId}&chunkIndex=${chunkIndex}`;
+    return worker.fetch(new Request(url, {
+      method: "GET",
+      headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": ip }
+    }), mockEnv);
+  }
+
+  // Records every Firestore path/body the Worker sends so tests can prove the
+  // victim's tree was never read or written.
+  async function f009WithFirestoreRecorder(fn) {
+    const touched = [];
+    const prevInjector = mockFirestoreFaultInjector;
+    mockFirestoreFaultInjector = async (urlStr, options) => {
+      touched.push(decodeURIComponent(new URL(urlStr).pathname));
+      if (options && options.body) touched.push(String(options.body));
+      return prevInjector ? prevInjector(urlStr, options) : undefined;
+    };
+    try {
+      await fn(touched);
+    } finally {
+      mockFirestoreFaultInjector = prevInjector;
+    }
+    return touched;
+  }
+
+  const f009AssertVictimUntouched = (touched, victimUid) => {
+    const hits = touched.filter(t => t.includes(`users/${victimUid}`));
+    assert.equal(hits.length, 0, `Worker must never access the victim's Firestore tree (saw ${hits.length} access(es))`);
+  };
+
+  await test("F009-01: Owning user's pinned restore streams all chunks in order (valid restore preserved)", async () => {
+    const uid = f009Uid("OwnerA");
+    const token = setupPhase1User(uid);
+    const backupId = f009RealisticBackupId();
+    f009SeedCommittedSnapshot(uid, backupId, 250);
+    const ip = "10.9.0.1";
+    const key = `rst_${crypto.randomUUID()}`;
+
+    const startRes = await f009StartRestore(token, key, null, ip);
+    assert.equal(startRes.status, 200);
+    const startBody = await startRes.json();
+    assert.equal(startBody.backupId, backupId, "Restore must pin the user's own active snapshot");
+    assert.equal(startBody.totalChunks, 2);
+
+    const c0 = await f009GetChunk(token, key, encodeURIComponent(backupId), 0, ip);
+    assert.equal(c0.status, 200);
+    const b0 = await c0.json();
+    const c1 = await f009GetChunk(token, key, encodeURIComponent(backupId), 1, ip);
+    assert.equal(c1.status, 200);
+    const b1 = await c1.json();
+
+    assert.equal(b0.records.length, 200);
+    assert.equal(b0.isLastChunk, false);
+    assert.equal(b1.records.length, 50);
+    assert.equal(b1.isLastChunk, true);
+    assert.equal(b0.totalRecords, 250);
+    const all = [...b0.records, ...b1.records].map(r => r.dateString);
+    assert.deepEqual(all, [...all].sort(), "Chunk ordering must be preserved across pages");
+    assert.equal(new Set(all).size, 250, "No duplicate or missing records across chunks");
+  });
+
+  await test("F009-02: User cannot request another user's valid-looking backupId via /api/restore/chunk", async () => {
+    const victimUid = f009Uid("VictimB");
+    const attackerUid = f009Uid("AttackerB");
+    const victimBackupId = f009RealisticBackupId();
+    const attackerBackupId = f009RealisticBackupId();
+    setupPhase1User(victimUid);
+    const attackerToken = setupPhase1User(attackerUid);
+    f009SeedCommittedSnapshot(victimUid, victimBackupId, 5, "07");
+    f009SeedCommittedSnapshot(attackerUid, attackerBackupId, 3, "08");
+    const ip = "10.9.0.2";
+    const key = `rst_${crypto.randomUUID()}`;
+
+    // Attacker holds a legitimate, live restore session on THEIR OWN snapshot.
+    assert.equal((await f009StartRestore(attackerToken, key, null, ip)).status, 200);
+
+    const touched = await f009WithFirestoreRecorder(async () => {
+      const res = await f009GetChunk(attackerToken, key, encodeURIComponent(victimBackupId), 0, ip);
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.success, false);
+      assert.equal(body.code, "RESTORE_NOT_AUTHORIZED");
+      assert.ok(!("records" in body) && !("dailyRecords" in body), "No records may be returned");
+      assert.ok(!JSON.stringify(body).includes(victimUid), "Response must not reference the victim");
+    });
+    f009AssertVictimUntouched(touched, victimUid);
+
+    // A random never-existing ID yields the exact same response (no existence oracle).
+    const resMissing = await f009GetChunk(attackerToken, key, encodeURIComponent(f009RealisticBackupId()), 0, ip);
+    assert.equal(resMissing.status, 403);
+    assert.equal((await resMissing.json()).code, "RESTORE_NOT_AUTHORIZED");
+  });
+
+  await test("F009-03: A different valid backupId of the SAME user that is not the pinned one is rejected", async () => {
+    const uid = f009Uid("OwnerC");
+    const token = setupPhase1User(uid);
+    const olderBackupId = f009RealisticBackupId();
+    f009SeedCommittedSnapshot(uid, olderBackupId, 4, "05");
+    const pinnedBackupId = f009RealisticBackupId();
+    f009SeedCommittedSnapshot(uid, pinnedBackupId, 6, "06"); // becomes activeBackupId
+    const ip = "10.9.0.3";
+    const key = `rst_${crypto.randomUUID()}`;
+    const startRes = await f009StartRestore(token, key, null, ip);
+    assert.equal(startRes.status, 200);
+    assert.equal((await startRes.json()).backupId, pinnedBackupId);
+
+    const res = await f009GetChunk(token, key, encodeURIComponent(olderBackupId), 0, ip);
+    assert.equal(res.status, 403, "Chunk endpoint may only serve the snapshot pinned on the restore claim");
+  });
+
+  await test("F009-04: '../' and '..\\' traversal attempts in /api/restore/chunk are rejected without touching other users", async () => {
+    const victimUid = f009Uid("VictimD");
+    const attackerUid = f009Uid("AttackerD");
+    const victimBackupId = f009RealisticBackupId();
+    setupPhase1User(victimUid);
+    const attackerToken = setupPhase1User(attackerUid);
+    f009SeedCommittedSnapshot(victimUid, victimBackupId, 5, "09");
+    const attackerBackupId = f009RealisticBackupId();
+    f009SeedCommittedSnapshot(attackerUid, attackerBackupId, 2, "10");
+    const ip = "10.9.0.4";
+    const key = `rst_${crypto.randomUUID()}`;
+    assert.equal((await f009StartRestore(attackerToken, key, null, ip)).status, 200);
+
+    const payloads = [
+      `../../${victimUid}/backup_snapshots/${victimBackupId}`,
+      `../${victimBackupId}`,
+      `..`,
+      `.`,
+      `${attackerBackupId}/../../../${victimUid}/backup_snapshots/${victimBackupId}`,
+      `..\\..\\${victimUid}\\backup_snapshots\\${victimBackupId}`,
+      `..\\${victimBackupId}`,
+      `/users/${victimUid}/backup_snapshots/${victimBackupId}`
+    ];
+    const touched = await f009WithFirestoreRecorder(async () => {
+      for (const [i, p] of payloads.entries()) {
+        const res = await f009GetChunk(attackerToken, key, encodeURIComponent(p), 0, ip);
+        assert.equal(res.status, 400, `Traversal payload #${i} must be rejected with 400`);
+        const body = await res.json();
+        assert.equal(body.code, "INVALID_BACKUP_ID");
+        assert.ok(!("records" in body));
+      }
+    });
+    f009AssertVictimUntouched(touched, victimUid);
+  });
+
+  await test("F009-05: URL-encoded and double-encoded traversal attempts are rejected", async () => {
+    const victimUid = f009Uid("VictimE");
+    const attackerUid = f009Uid("AttackerE");
+    const victimBackupId = f009RealisticBackupId();
+    setupPhase1User(victimUid);
+    const attackerToken = setupPhase1User(attackerUid);
+    f009SeedCommittedSnapshot(victimUid, victimBackupId, 5, "11");
+    f009SeedCommittedSnapshot(attackerUid, f009RealisticBackupId(), 2, "12");
+    const ip = "10.9.0.5";
+    const key = `rst_${crypto.randomUUID()}`;
+    assert.equal((await f009StartRestore(attackerToken, key, null, ip)).status, 200);
+
+    // Inserted verbatim into the query string.
+    const rawPayloads = [
+      `%2e%2e%2f%2e%2e%2f${victimUid}%2fbackup_snapshots%2f${victimBackupId}`,
+      `%2E%2E%2F${victimBackupId}`,
+      `..%2f..%2f${victimUid}%2fbackup_snapshots%2f${victimBackupId}`,
+      `%2e%2e%5c%2e%2e%5c${victimUid}%5cbackup_snapshots%5c${victimBackupId}`,
+      `%252e%252e%252f%252e%252e%252f${victimUid}%252fbackup_snapshots%252f${victimBackupId}`,
+      `%c0%ae%c0%ae%c0%af${victimBackupId}`,
+      `${victimBackupId}%00`,
+      `${victimBackupId}%2f..`
+    ];
+    const touched = await f009WithFirestoreRecorder(async () => {
+      for (const [i, p] of rawPayloads.entries()) {
+        const res = await f009GetChunk(attackerToken, key, p, 0, ip);
+        assert.equal(res.status, 400, `Encoded payload #${i} must be rejected with 400`);
+        assert.equal((await res.json()).code, "INVALID_BACKUP_ID");
+      }
+    });
+    f009AssertVictimUntouched(touched, victimUid);
+  });
+
+  await test("F009-06: Empty, malformed, oversized and unexpected backupIds are rejected with 400", async () => {
+    const uid = f009Uid("OwnerF");
+    const token = setupPhase1User(uid);
+    const backupId = f009RealisticBackupId();
+    f009SeedCommittedSnapshot(uid, backupId, 2, "01");
+    const ip = "10.9.0.6";
+    const key = `rst_${crypto.randomUUID()}`;
+    assert.equal((await f009StartRestore(token, key, null, ip)).status, 200);
+
+    // Missing and empty
+    for (const url of [
+      `https://refocus.workers.dev/api/restore/chunk?idempotencyKey=${key}&chunkIndex=0`,
+      `https://refocus.workers.dev/api/restore/chunk?idempotencyKey=${key}&backupId=&chunkIndex=0`
+    ]) {
+      const res = await worker.fetch(new Request(url, { method: "GET", headers: { "Authorization": `Bearer ${token}`, "CF-Connecting-IP": ip } }), mockEnv);
+      assert.equal(res.status, 400, "Missing/empty backupId must be 400");
+    }
+
+    const bad = [
+      " ",
+      `${backupId} `,
+      "a b",
+      "a.b",
+      `${backupId}.json`,
+      "abc;rm",
+      "abc?x=1",
+      "abc#frag",
+      "ab%cd",
+      "a\tb",
+      "a\nb",
+      "äöü",
+      "∕etc",           // division-slash look-alike
+      "__name__",            // Firestore-reserved
+      "A".repeat(129),       // oversized
+      "A".repeat(5000)
+    ];
+    for (const b of bad) {
+      const res = await f009GetChunk(token, key, encodeURIComponent(b), 0, ip);
+      assert.equal(res.status, 400, `Malformed backupId (len=${b.length}) must be 400`);
+      assert.equal((await res.json()).code, "INVALID_BACKUP_ID");
+    }
+  });
+
+  await test("F009-07: Missing, expired, released and mismatched restore sessions are rejected", async () => {
+    const uid = f009Uid("OwnerG");
+    const token = setupPhase1User(uid);
+    const backupId = f009RealisticBackupId();
+    f009SeedCommittedSnapshot(uid, backupId, 3, "02");
+    const ip = "10.9.0.7";
+    const nowMs = Date.now();
+    const todayIst = getIstDateString(nowMs);
+    const claimPath = `daily_quota_claims/${uid}_${todayIst}_RESTORE`;
+    const encId = encodeURIComponent(backupId);
+
+    // (a) No restore session at all
+    let res = await f009GetChunk(token, `rst_${crypto.randomUUID()}`, encId, 0, ip);
+    assert.equal(res.status, 410);
+    assert.equal((await res.json()).code, "PIN_LEASE_EXPIRED");
+
+    const seedClaim = (overrides) => {
+      mockFirestore.set(claimPath, {
+        uid: { stringValue: uid },
+        status: { stringValue: "DISPATCHED" },
+        idempotencyKey: { stringValue: "rst_session_g" },
+        pinnedSnapshotId: { stringValue: backupId },
+        pinStatus: { stringValue: "PINNED" },
+        attemptCount: { integerValue: "1" },
+        pinLeaseExpiresAtMs: { integerValue: (nowMs + 15 * 60 * 1000).toString() },
+        offlineGraceExpiresAtMs: { integerValue: (nowMs + 24 * 3600 * 1000).toString() },
+        dispatchedAtMs: { integerValue: nowMs.toString() },
+        ...overrides
+      });
+      mockDocUpdateTimes.set(claimPath, new Date().toISOString());
+    };
+
+    // (b) Live session but wrong idempotency key
+    seedClaim({});
+    res = await f009GetChunk(token, "rst_not_my_session", encId, 0, ip);
+    assert.equal(res.status, 410);
+
+    // Sanity: the same live session with the right key works
+    res = await f009GetChunk(token, "rst_session_g", encId, 0, ip);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).records.length, 3);
+
+    // (c) Reconciler-expired session
+    seedClaim({ status: { stringValue: "EXPIRED_UNACKNOWLEDGED" }, pinStatus: { stringValue: "EXPIRED" } });
+    res = await f009GetChunk(token, "rst_session_g", encId, 0, ip);
+    assert.equal(res.status, 410);
+
+    // (d) Released after ACK
+    seedClaim({ status: { stringValue: "ACKNOWLEDGED" }, pinStatus: { stringValue: "RELEASED" } });
+    res = await f009GetChunk(token, "rst_session_g", encId, 0, ip);
+    assert.equal(res.status, 410);
+
+    // (e) Still PINNED but past the offline grace window (reconciler not yet run)
+    seedClaim({ offlineGraceExpiresAtMs: { integerValue: (nowMs - 1000).toString() } });
+    const beforeExpired = mockDocUpdateTimes.get(claimPath);
+    res = await f009GetChunk(token, "rst_session_g", encId, 0, ip);
+    assert.equal(res.status, 410);
+    assert.equal(mockDocUpdateTimes.get(claimPath), beforeExpired, "Expired session must not have its lease renewed");
+
+    // (f) Claim with no pinned snapshot
+    seedClaim({ pinnedSnapshotId: { stringValue: "" } });
+    res = await f009GetChunk(token, "rst_session_g", encId, 0, ip);
+    assert.equal(res.status, 403);
+
+    // (g) Unauthorized backupId on a live session must not renew the lease
+    seedClaim({});
+    const beforeMismatch = mockDocUpdateTimes.get(claimPath);
+    res = await f009GetChunk(token, "rst_session_g", encodeURIComponent(f009RealisticBackupId()), 0, ip);
+    assert.equal(res.status, 403);
+    assert.equal(mockDocUpdateTimes.get(claimPath), beforeMismatch, "Unauthorized request must have no side effects");
+  });
+
+  await test("F009-08: POST /api/restore rejects traversal / malformed backupId and creates no claim", async () => {
+    const victimUid = f009Uid("VictimH");
+    const attackerUid = f009Uid("AttackerH");
+    const victimBackupId = f009RealisticBackupId();
+    setupPhase1User(victimUid);
+    const attackerToken = setupPhase1User(attackerUid);
+    f009SeedCommittedSnapshot(victimUid, victimBackupId, 5, "04");
+    const ip = "10.9.0.8";
+    const todayIst = getIstDateString(Date.now());
+
+    const payloads = [
+      `../../${victimUid}/backup_manifests/${victimBackupId}`,
+      `..\\..\\${victimUid}\\backup_manifests\\${victimBackupId}`,
+      `%2e%2e%2f${victimBackupId}`,
+      "A".repeat(129),
+      "a.b"
+    ];
+    const touched = await f009WithFirestoreRecorder(async () => {
+      for (const [i, p] of payloads.entries()) {
+        const res = await f009StartRestore(attackerToken, `rst_${crypto.randomUUID()}`, p, ip);
+        assert.equal(res.status, 400, `Restore payload #${i} must be rejected`);
+        assert.equal((await res.json()).code, "INVALID_BACKUP_ID");
+      }
+    });
+    f009AssertVictimUntouched(touched, victimUid);
+    assert.equal(mockFirestore.has(`daily_quota_claims/${attackerUid}_${todayIst}_RESTORE`), false, "No restore claim may be created");
+
+    // The victim's real (valid-format) backupId resolves only under the
+    // attacker's own tree -> not found, no data.
+    const res = await f009StartRestore(attackerToken, `rst_${crypto.randomUUID()}`, victimBackupId, ip);
+    assert.equal(res.status, 404);
+    assert.ok(!("dailyRecords" in (await res.json())));
+  });
+
+  await test("F009-09: Backup write routes reject unsafe backupId / requestId (no cross-user writes)", async () => {
+    const victimUid = f009Uid("VictimI");
+    const attackerUid = f009Uid("AttackerI");
+    const victimBackupId = f009RealisticBackupId();
+    setupPhase1User(victimUid);
+    const attackerToken = setupPhase1User(attackerUid);
+    f009SeedCommittedSnapshot(victimUid, victimBackupId, 2, "02");
+    const ip = "10.9.0.9";
+    const traversal = `../../${victimUid}/backup_manifests/${victimBackupId}`;
+    const post = (path, body) => worker.fetch(new Request(`https://refocus.workers.dev${path}`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${attackerToken}`, "Content-Type": "application/json", "CF-Connecting-IP": ip },
+      body: JSON.stringify(body)
+    }), mockEnv, {});
+
+    const touched = await f009WithFirestoreRecorder(async () => {
+      let res = await post("/api/backup/chunk", { backupId: traversal, chunkIndex: 0, dailyRecords: [{ dateString: "2024-01-01", totalReelsCount: 1 }] });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).code, "INVALID_BACKUP_ID");
+
+      res = await post("/api/backup/finalize", { backupId: traversal, requestId: "req_x" });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).code, "INVALID_BACKUP_ID");
+
+      res = await post("/api/backup/init", { requestId: `req/../../${victimUid}` });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).code, "INVALID_REQUEST_ID");
+
+      res = await post("/api/backup", { requestId: `req/../../${victimUid}`, dailyRecords: [{ dateString: "2024-01-01", totalReelsCount: 1 }] });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).code, "INVALID_REQUEST_ID");
+    });
+    f009AssertVictimUntouched(touched, victimUid);
+  });
+
+  await test("F009-10: isValidBackupId / fetchSnapshotRecords accept real formats and refuse unsafe IDs", async () => {
+    const valid = [
+      `${getIstDateString(Date.now())}_1_req_${crypto.randomUUID()}`,
+      `${getIstDateString(Date.now())}_42_req_${crypto.randomUUID()}`,
+      "legacy",
+      "legacy_backup_aB3dE5gH7jK9mN1pQ3sT5vW7yZ9b",
+      "bk_audit_stream_11"
+    ];
+    for (const v of valid) assert.equal(isValidBackupId(v), true, `expected valid: ${v}`);
+    for (const v of ["", "..", ".", "../x", "..\\x", "a/b", "a\\b", "%2e%2e", "a.b", "__x__", "A".repeat(129), null, undefined, 42, {}]) {
+      assert.equal(isValidBackupId(v), false, `expected invalid: ${String(v).slice(0, 20)}`);
+    }
+    assert.equal(isValidBackupRequestId(`req_${crypto.randomUUID()}`), true);
+    assert.equal(isValidBackupRequestId("req/../x"), false);
+    assert.equal(isValidBackupRequestId("r".repeat(97)), false);
+
+    await assert.rejects(
+      () => fetchSnapshotRecords(f009Uid("UnitJ"), "../../otherUser/backup_snapshots/x", mockEnv),
+      (err) => err.code === "INVALID_BACKUP_ID"
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // BATCH 2 REMEDIATION: F-002 / F-003 / F-004 / F-006
+  // Webhook event time, staleness, promo renewal amount, server reconciles.
+  //
+  // Fixtures follow the shape of real Razorpay webhook envelopes:
+  //   { entity: "event", account_id, event, contains: [...], payload: {...}, created_at }
+  // Razorpay subscription / payment / refund / dispute entities carry
+  // `created_at` (creation time) but NO `updated_at`; none is invented here.
+  // The envelope's top-level `created_at` is when the event happened.
+  // -------------------------------------------------------------------------
+  // Webhooks are rate limited per source IP (120/min); give each call a
+  // distinct Razorpay-like source address so these tests are independent.
+  let b2IpCounter = 0;
+  const b2SendWebhook = (payload, eventId) => {
+    b2IpCounter++;
+    return sendWebhook(payload, eventId, { headers: { "CF-Connecting-IP": `10.66.${Math.floor(b2IpCounter / 250)}.${b2IpCounter % 250 + 1}` } });
+  };
+  const B2_NOW_SEC = () => Math.floor(Date.now() / 1000);
+  const b2Uid = (label) => `B2${label}`.padEnd(28, "q").slice(0, 28);
+  const b2SubId = (label) => `sub_B2${label}${crypto.randomBytes(4).toString("hex")}`;
+  const b2PayId = (label) => `pay_B2${label}${crypto.randomBytes(4).toString("hex")}`;
+
+  function b2SubscriptionEntity({ id, uid, planId = mockEnv.RAZORPAY_PLAN_ID, status = "active", createdAt, currentStart, currentEnd, paidCount = 1, coupon = null, endedAt = null, chargeAt }) {
+    return {
+      id,
+      entity: "subscription",
+      plan_id: planId,
+      customer_id: "cust_B2TestCustomer01",
+      status,
+      current_start: currentStart,
+      current_end: currentEnd,
+      ended_at: endedAt,
+      quantity: 1,
+      notes: coupon ? { firebase_uid: uid, coupon_code: coupon } : { firebase_uid: uid },
+      charge_at: chargeAt === undefined ? currentEnd : chargeAt,
+      start_at: currentStart,
+      end_at: currentStart + 120 * 30 * 86400,
+      auth_attempts: 0,
+      total_count: 120,
+      paid_count: paidCount,
+      customer_notify: true,
+      created_at: createdAt,
+      expire_by: null,
+      short_url: null,
+      has_scheduled_changes: false,
+      change_scheduled_at: null,
+      source: "api",
+      payment_method: "upi",
+      offer_id: coupon ? mockEnv.RAZORPAY_PROMOTIONAL_OFFER_ID : null,
+      remaining_count: 120 - paidCount
+    };
+  }
+
+  // Razorpay payment entities for subscription charges: no subscription_id,
+  // and here deliberately no firebase_uid notes, so attribution must come
+  // from the Worker's own maps.
+  function b2PaymentEntity({ id, amount, createdAt, status = "captured", amountRefunded = 0 }) {
+    return {
+      id,
+      entity: "payment",
+      amount,
+      currency: "INR",
+      status,
+      order_id: null,
+      invoice_id: `inv_${id.slice(4)}`,
+      international: false,
+      method: "upi",
+      amount_refunded: amountRefunded,
+      refund_status: amountRefunded ? "full" : null,
+      captured: true,
+      description: "Subscription payment",
+      card_id: null,
+      bank: null,
+      wallet: null,
+      vpa: "test@upi",
+      customer_id: "cust_B2TestCustomer01",
+      token_id: "token_B2Test01",
+      notes: [],
+      fee: Math.round(amount * 0.02),
+      tax: 0,
+      error_code: null,
+      error_description: null,
+      created_at: createdAt
+    };
+  }
+
+  function b2Envelope(event, contains, payload, createdAt) {
+    return { entity: "event", account_id: "acc_B2TestAccount01", event, contains, payload, created_at: createdAt };
+  }
+
+  async function b2Activate({ uid, subId, payId, eventTimeSec, subCreatedSec, periodStartSec, periodEndSec, amount = 3900, planId, coupon = null, paidCount = 1 }) {
+    const res = await b2SendWebhook(b2Envelope("subscription.activated", ["subscription", "payment"], {
+      subscription: { entity: b2SubscriptionEntity({ id: subId, uid, planId, createdAt: subCreatedSec, currentStart: periodStartSec, currentEnd: periodEndSec, paidCount, coupon }) },
+      payment: { entity: b2PaymentEntity({ id: payId, amount, createdAt: eventTimeSec - 5 }) }
+    }, eventTimeSec), `evt_B2act_${payId}`);
+    assert.equal(res.status, 200, "activation webhook must be accepted");
+    const doc = mockFirestore.get(`users/${uid}/subscription/status`);
+    assert.equal(doc?.subscriptionStatus?.stringValue, "ACTIVE", "precondition: activation applied");
+    assert.equal(doc?.premium?.booleanValue, true);
+    return doc;
+  }
+
+  const b2Doc = (uid) => mockFirestore.get(`users/${uid}/subscription/status`);
+
+  // ---------------- F-002: revocations after activation -----------------
+
+  await test("B2-F002-01: refund.processed (refund+payment envelope, no subscription entity) revokes access after activation", async () => {
+    const uid = b2Uid("Refund01"); const subId = b2SubId("rf"); const payId = b2PayId("rf");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 3 * 86400, subCreatedSec: now - 3 * 86400 - 600, periodStartSec: now - 3 * 86400, periodEndSec: now + 27 * 86400 });
+
+    const res = await b2SendWebhook(b2Envelope("refund.processed", ["refund", "payment"], {
+      refund: { entity: { id: `rfnd_${payId.slice(4)}`, entity: "refund", amount: 3900, currency: "INR", payment_id: payId, notes: [], receipt: null, acquirer_data: { rrn: null }, created_at: now - 120, batch_id: null, status: "processed", speed_processed: "normal", speed_requested: "normal" } },
+      payment: { entity: b2PaymentEntity({ id: payId, amount: 3900, createdAt: now - 3 * 86400 - 5, status: "refunded", amountRefunded: 3900 }) }
+    }, now - 60), `evt_B2refund_${payId}`);
+    assert.equal(res.status, 200);
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "CANCELLED", "refund must revoke");
+    assert.equal(doc.premium.booleanValue, false);
+    assert.ok(doc.refundedAt, "refundedAt must be recorded");
+  });
+
+  await test("B2-F002-02: subscription.halted after activation revokes access", async () => {
+    const uid = b2Uid("Halt02"); const subId = b2SubId("ht"); const payId = b2PayId("ht");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 33 * 86400, subCreatedSec: now - 33 * 86400 - 600, periodStartSec: now - 33 * 86400, periodEndSec: now - 3 * 86400 });
+
+    const res = await b2SendWebhook(b2Envelope("subscription.halted", ["subscription"], {
+      subscription: { entity: b2SubscriptionEntity({ id: subId, uid, status: "halted", createdAt: now - 33 * 86400 - 600, currentStart: now - 33 * 86400, currentEnd: now - 3 * 86400, paidCount: 1 }) }
+    }, now - 60), `evt_B2halt_${subId}`);
+    assert.equal(res.status, 200);
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "HALTED");
+    assert.equal(doc.premium.booleanValue, false);
+  });
+
+  await test("B2-F002-03: subscription.cancelled (immediate) after activation revokes access", async () => {
+    const uid = b2Uid("Cancel03"); const subId = b2SubId("cn"); const payId = b2PayId("cn");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 5 * 86400, subCreatedSec: now - 5 * 86400 - 600, periodStartSec: now - 5 * 86400, periodEndSec: now + 25 * 86400 });
+
+    const res = await b2SendWebhook(b2Envelope("subscription.cancelled", ["subscription"], {
+      subscription: { entity: b2SubscriptionEntity({ id: subId, uid, status: "cancelled", createdAt: now - 5 * 86400 - 600, currentStart: now - 5 * 86400, currentEnd: now + 25 * 86400, endedAt: now - 90, paidCount: 1 }) }
+    }, now - 60), `evt_B2cancel_${subId}`);
+    assert.equal(res.status, 200);
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "CANCELLED");
+    assert.equal(doc.premium.booleanValue, false);
+  });
+
+  await test("B2-F002-04: dispute created then lost (payment+dispute envelopes sharing dispute.created_at) revokes access", async () => {
+    const uid = b2Uid("Dispute04"); const subId = b2SubId("dp"); const payId = b2PayId("dp");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 10 * 86400, subCreatedSec: now - 10 * 86400 - 600, periodStartSec: now - 10 * 86400, periodEndSec: now + 20 * 86400 });
+
+    const disputeId = `disp_${payId.slice(4)}`;
+    const dispute = (status) => ({ id: disputeId, entity: "dispute", payment_id: payId, amount: 3900, currency: "INR", amount_deducted: 0, reason_code: "chargeback", reason_description: "Customer disputed", respond_by: now + 5 * 86400, status, phase: "chargeback", comments: null, evidence: null, created_at: now - 2 * 86400 });
+    const payment = b2PaymentEntity({ id: payId, amount: 3900, createdAt: now - 10 * 86400 - 5 });
+
+    let res = await b2SendWebhook(b2Envelope("payment.dispute.created", ["payment", "dispute"], { payment: { entity: payment }, dispute: { entity: dispute("open") } }, now - 2 * 86400), `evt_B2disp_created_${disputeId}`);
+    assert.equal(res.status, 200);
+    assert.equal(b2Doc(uid).disputeHold?.booleanValue, true, "dispute.created must apply a hold");
+
+    res = await b2SendWebhook(b2Envelope("payment.dispute.lost", ["payment", "dispute"], { payment: { entity: payment }, dispute: { entity: dispute("lost") } }, now - 60), `evt_B2disp_lost_${disputeId}`);
+    assert.equal(res.status, 200);
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "CANCELLED", "lost dispute (second event of the same dispute) must revoke");
+    assert.equal(doc.premium.booleanValue, false);
+  });
+
+  await test("B2-F002-05: subscription.pending and subscription.completed after activation are applied", async () => {
+    const now = B2_NOW_SEC();
+    {
+      const uid = b2Uid("Pending05"); const subId = b2SubId("pd"); const payId = b2PayId("pd");
+      await b2Activate({ uid, subId, payId, eventTimeSec: now - 31 * 86400, subCreatedSec: now - 31 * 86400 - 600, periodStartSec: now - 31 * 86400, periodEndSec: now - 86400 });
+      const res = await b2SendWebhook(b2Envelope("subscription.pending", ["subscription"], {
+        subscription: { entity: b2SubscriptionEntity({ id: subId, uid, status: "pending", createdAt: now - 31 * 86400 - 600, currentStart: now - 31 * 86400, currentEnd: now - 86400, paidCount: 1 }) }
+      }, now - 60), `evt_B2pending_${subId}`);
+      assert.equal(res.status, 200);
+      assert.equal(b2Doc(uid).subscriptionStatus.stringValue, "PENDING");
+    }
+    {
+      const uid = b2Uid("Completed05"); const subId = b2SubId("cp"); const payId = b2PayId("cp");
+      await b2Activate({ uid, subId, payId, eventTimeSec: now - 31 * 86400, subCreatedSec: now - 31 * 86400 - 600, periodStartSec: now - 31 * 86400, periodEndSec: now - 86400 });
+      const res = await b2SendWebhook(b2Envelope("subscription.completed", ["subscription"], {
+        subscription: { entity: b2SubscriptionEntity({ id: subId, uid, status: "completed", createdAt: now - 31 * 86400 - 600, currentStart: now - 31 * 86400, currentEnd: now - 86400, endedAt: now - 86400, paidCount: 120 }) }
+      }, now - 60), `evt_B2completed_${subId}`);
+      assert.equal(res.status, 200);
+      const doc = b2Doc(uid);
+      assert.equal(doc.subscriptionStatus.stringValue, "EXPIRED");
+      assert.equal(doc.premium.booleanValue, false);
+    }
+  });
+
+  await test("B2-F002-06: genuinely older revocation and replayed activation are still rejected (ordering preserved)", async () => {
+    const uid = b2Uid("Order06"); const subId = b2SubId("or"); const payId = b2PayId("or");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 100, subCreatedSec: now - 86400, periodStartSec: now - 100, periodEndSec: now + 30 * 86400 });
+    // halt event that happened BEFORE the applied activation
+    const res = await b2SendWebhook(b2Envelope("subscription.halted", ["subscription"], {
+      subscription: { entity: b2SubscriptionEntity({ id: subId, uid, status: "halted", createdAt: now - 86400, currentStart: now - 31 * 86400, currentEnd: now - 86400 }) }
+    }, now - 500), `evt_B2oldhalt_${subId}`);
+    assert.equal(res.status, 200);
+    assert.equal(b2Doc(uid).subscriptionStatus.stringValue, "ACTIVE", "an older halt must not override a newer activation");
+  });
+
+  await test("B2-F002-07: lifecycle event for a different (old) subscription does not revoke the current one", async () => {
+    const uid = b2Uid("Foreign07"); const subOld = b2SubId("old"); const subNew = b2SubId("new"); const payId = b2PayId("fg");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId: subNew, payId, eventTimeSec: now - 86400, subCreatedSec: now - 86400 - 600, periodStartSec: now - 86400, periodEndSec: now + 29 * 86400 });
+    mockFirestore.set(`subscription_map/${subOld}`, { firebaseUid: { stringValue: uid }, planId: { stringValue: mockEnv.RAZORPAY_PLAN_ID } });
+    const res = await b2SendWebhook(b2Envelope("subscription.halted", ["subscription"], {
+      subscription: { entity: b2SubscriptionEntity({ id: subOld, uid, status: "halted", createdAt: now - 90 * 86400, currentStart: now - 60 * 86400, currentEnd: now - 30 * 86400 }) }
+    }, now - 30), `evt_B2foreign_${subOld}`);
+    assert.equal(res.status, 200);
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionId.stringValue, subNew);
+    assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE", "old subscription's halt must not revoke the current subscription");
+    assert.equal(doc.premium.booleanValue, true);
+  });
+
+  // ---------------- F-003: cycle-boundary renewal after ensure EXPIRED ----
+
+  await test("B2-F003-01: renewal subscription.charged is applied after ensure-subscription marked EXPIRED at the cycle boundary", async () => {
+    const uid = b2Uid("Boundary31"); const subId = b2SubId("bd"); const pay1 = b2PayId("bd1"); const pay2 = b2PayId("bd2");
+    const googleSub = `google_sub_${uid}`;
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const now = B2_NOW_SEC();
+    const cycle1Start = now - 30 * 86400 - 120;
+    const boundary = now - 120; // period ended 2 minutes ago; renewal charge still processing
+
+    await b2Activate({ uid, subId, payId: pay1, eventTimeSec: cycle1Start, subCreatedSec: cycle1Start - 600, periodStartSec: cycle1Start, periodEndSec: boundary });
+
+    // Razorpay has not advanced the cycle yet when ensure-subscription runs.
+    mockRazorpaySubscriptions.set(subId, b2SubscriptionEntity({ id: subId, uid, createdAt: cycle1Start - 600, currentStart: cycle1Start, currentEnd: boundary, paidCount: 1 }));
+    const ensureRes = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json", "CF-Connecting-IP": "10.20.0.31" },
+      body: "{}"
+    }), mockEnv, {});
+    assert.equal(ensureRes.status, 200);
+    assert.equal(b2Doc(uid).subscriptionStatus.stringValue, "EXPIRED", "precondition: ensure marked EXPIRED at boundary");
+
+    // The renewal charge happened at the boundary (before ensure's write) and
+    // its webhook is delivered afterwards.
+    const res = await b2SendWebhook(b2Envelope("subscription.charged", ["subscription", "payment"], {
+      subscription: { entity: b2SubscriptionEntity({ id: subId, uid, createdAt: cycle1Start - 600, currentStart: boundary, currentEnd: boundary + 30 * 86400, paidCount: 2 }) },
+      payment: { entity: b2PaymentEntity({ id: pay2, amount: 3900, createdAt: boundary + 20 }) }
+    }, boundary + 25), `evt_B2renew_${pay2}`);
+    assert.equal(res.status, 200);
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE", "paying user must not stay locked out");
+    assert.equal(doc.premium.booleanValue, true);
+    assert.equal(doc.latestPaymentId.stringValue, pay2);
+    assert.equal(doc.currentPeriodEnd.timestampValue, new Date((boundary + 30 * 86400) * 1000).toISOString());
+  });
+
+  // ---------------- F-004: promo cycle 4 after /verify wins the race ------
+
+  await test("B2-F004-01: promo cycle-4 ₹29 renewal is accepted after /verify-subscription won the activation race", async () => {
+    const uid = b2Uid("Promo41"); const subId = b2SubId("pr");
+    const promoPlan = mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID;
+    const now = B2_NOW_SEC();
+    const subCreated = now - 600;
+    const pay1 = b2PayId("pr1");
+
+    // Cycle 1 (₹19): Razorpay state as fetched by /verify-subscription
+    mockRazorpaySubscriptions.set(subId, b2SubscriptionEntity({ id: subId, uid, planId: promoPlan, createdAt: subCreated, currentStart: now - 60, currentEnd: now - 60 + 30 * 86400, paidCount: 1, coupon: "PROMO19" }));
+    mockRazorpayPayments.set(pay1, { ...b2PaymentEntity({ id: pay1, amount: 1900, createdAt: now - 65 }), notes: { firebase_uid: uid, coupon_code: "PROMO19" } });
+    const verifyRes = await worker.fetch(new Request("https://refocus.workers.dev/api/verify-subscription", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${createMockFirebaseIdToken(uid)}`, "CF-Connecting-IP": "10.20.0.41" },
+      body: JSON.stringify({ subscription_id: subId, payment_id: pay1, signature: computeHmacHex(`${pay1}|${subId}`, mockEnv.RAZORPAY_KEY_SECRET) })
+    }), mockEnv, {});
+    assert.equal(verifyRes.status, 200, "verify must succeed");
+
+    // The cycle-1 webhooks lose the race (created before verify, delivered after).
+    for (const evt of ["subscription.activated", "subscription.charged"]) {
+      const r = await b2SendWebhook(b2Envelope(evt, ["subscription", "payment"], {
+        subscription: { entity: b2SubscriptionEntity({ id: subId, uid, planId: promoPlan, createdAt: subCreated, currentStart: now - 60, currentEnd: now - 60 + 30 * 86400, paidCount: 1, coupon: "PROMO19" }) },
+        payment: { entity: b2PaymentEntity({ id: pay1, amount: 1900, createdAt: now - 65 }) }
+      }, now - 62), `evt_B2promo_c1_${evt}_${subId}`);
+      assert.equal(r.status, 200);
+    }
+
+    // Cycles 2..4. Event times are kept within the Worker's 5-minute future
+    // skew window while still being strictly increasing.
+    const cycles = [
+      { n: 2, amount: 1900, t: now + 30 },
+      { n: 3, amount: 1900, t: now + 60 },
+      { n: 4, amount: 2900, t: now + 90 }
+    ];
+    for (const c of cycles) {
+      const payId = b2PayId(`pr${c.n}`);
+      const start = now - 60 + (c.n - 1) * 30 * 86400;
+      const r = await b2SendWebhook(b2Envelope("subscription.charged", ["subscription", "payment"], {
+        subscription: { entity: b2SubscriptionEntity({ id: subId, uid, planId: promoPlan, createdAt: subCreated, currentStart: start, currentEnd: start + 30 * 86400, paidCount: c.n, coupon: "PROMO19" }) },
+        payment: { entity: b2PaymentEntity({ id: payId, amount: c.amount, createdAt: c.t - 5 }) }
+      }, c.t), `evt_B2promo_c${c.n}_${subId}`);
+      assert.equal(r.status, 200);
+      const rb = await r.json();
+      assert.notEqual(rb.status, "ignored_amount_mismatch", `cycle ${c.n} (₹${c.amount / 100}) must not be rejected as amount mismatch`);
+      assert.equal(b2Doc(uid).latestPaymentId.stringValue, payId, `cycle ${c.n} must be applied`);
+    }
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE");
+    assert.equal(doc.renewalCount.integerValue, "4", "renewalCount must track Razorpay paid_count");
+  });
+
+  await test("B2-F004-02: promo cycle amount helper uses paid_count, and a wrong amount is still rejected and logged", async () => {
+    assert.deepEqual(
+      [1, 2, 3, 4, 5].map(n => resolvePromoMonthlyExpectedAmount({ paidCount: n, storedRenewalCount: 0, paymentId: "pay_x", storedLatestPaymentId: "" }).expected),
+      [1900, 1900, 1900, 2900, 2900]
+    );
+    // Fallback without paid_count: stored count of 2 => this is paid cycle 3
+    assert.equal(resolvePromoMonthlyExpectedAmount({ paidCount: null, storedRenewalCount: 2, paymentId: "pay_new", storedLatestPaymentId: "pay_old" }).expected, 1900);
+    assert.equal(resolvePromoMonthlyExpectedAmount({ paidCount: null, storedRenewalCount: 3, paymentId: "pay_new", storedLatestPaymentId: "pay_old" }).expected, 2900);
+
+    // A ₹19 charge on paid cycle 5 is rejected and logged as a structured anomaly.
+    const uid = b2Uid("PromoBad42"); const subId = b2SubId("pb"); const payId = b2PayId("pb");
+    const now = B2_NOW_SEC();
+    mockFirestore.set(`subscription_map/${subId}`, { firebaseUid: { stringValue: uid }, planId: { stringValue: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID }, couponCode: { stringValue: "PROMO19" } });
+    const logged = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => { logged.push(args.join(" ")); };
+    let r;
+    try {
+      r = await b2SendWebhook(b2Envelope("subscription.charged", ["subscription", "payment"], {
+        subscription: { entity: b2SubscriptionEntity({ id: subId, uid, planId: mockEnv.RAZORPAY_PROMOTIONAL_PLAN_ID, createdAt: now - 150 * 86400, currentStart: now - 60, currentEnd: now + 30 * 86400, paidCount: 5, coupon: "PROMO19" }) },
+        payment: { entity: b2PaymentEntity({ id: payId, amount: 1900, createdAt: now - 65 }) }
+      }, now - 60), `evt_B2promo_bad_${subId}`);
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal((await r.json()).status, "ignored_amount_mismatch");
+    const anomaly = logged.map(l => { try { return JSON.parse(l); } catch { return null; } }).find(o => o && o.type === "billing_anomaly" && o.kind === "amount_mismatch");
+    assert.ok(anomaly, "structured amount_mismatch anomaly must be logged");
+    assert.equal(anomaly.expectedPaise, 2900);
+    assert.equal(anomaly.receivedPaise, 1900);
+    assert.equal(anomaly.cycleSource, "paid_count");
+    assert.ok(!JSON.stringify(anomaly).includes(uid), "anomaly log must not contain the Firebase UID");
+  });
+
+  // ---------------- F-006: server reconciles persist ---------------------
+
+  await test("B2-F006-01: /api/restore-subscription persists a Razorpay halt over prior webhook state (not just success:true)", async () => {
+    const uid = b2Uid("RestoreHalt61"); const subId = b2SubId("rh"); const payId = b2PayId("rh");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 35 * 86400, subCreatedSec: now - 35 * 86400 - 600, periodStartSec: now - 35 * 86400, periodEndSec: now - 5 * 86400 });
+    mockRazorpaySubscriptions.set(subId, b2SubscriptionEntity({ id: subId, uid, status: "halted", createdAt: now - 35 * 86400 - 600, currentStart: now - 35 * 86400, currentEnd: now - 5 * 86400 }));
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/restore-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${createMockFirebaseIdToken(uid)}`, "Content-Type": "application/json", "CF-Connecting-IP": "10.20.0.61" },
+      body: "{}"
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).status, "EXPIRED");
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "HALTED", "restore must persist the authoritative Razorpay state");
+    assert.equal(doc.premium.booleanValue, false);
+    assert.ok(doc.lastServerReconcileAt, "server reconcile must be recorded");
+
+    // A Razorpay retry of an OLD activation webhook (created before restore's
+    // fetch) must not resurrect access.
+    const replay = await b2SendWebhook(b2Envelope("subscription.activated", ["subscription", "payment"], {
+      subscription: { entity: b2SubscriptionEntity({ id: subId, uid, createdAt: now - 35 * 86400 - 600, currentStart: now - 3600, currentEnd: now - 3600 + 30 * 86400 }) },
+      payment: { entity: b2PaymentEntity({ id: b2PayId("rhx"), amount: 3900, createdAt: now - 3605 }) }
+    }, now - 3600), `evt_B2restore_replay_${subId}`);
+    assert.equal(replay.status, 200);
+    assert.equal(b2Doc(uid).subscriptionStatus.stringValue, "HALTED", "older webhook must not resurrect a server-reconciled halt");
+  });
+
+  await test("B2-F006-02: /api/restore-subscription persists a renewed active cycle after ensure marked EXPIRED", async () => {
+    const uid = b2Uid("RestoreAct62"); const subId = b2SubId("ra"); const payId = b2PayId("ra");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 31 * 86400, subCreatedSec: now - 31 * 86400 - 600, periodStartSec: now - 31 * 86400, periodEndSec: now - 86400 });
+    // A later server write (e.g. ensure-subscription) marked EXPIRED
+    mockFirestore.set(`users/${uid}/subscription/status`, { ...b2Doc(uid), subscriptionStatus: { stringValue: "EXPIRED" }, premium: { booleanValue: false }, updatedAt: { timestampValue: new Date().toISOString() } });
+    mockRazorpaySubscriptions.set(subId, b2SubscriptionEntity({ id: subId, uid, createdAt: now - 31 * 86400 - 600, currentStart: now - 86400, currentEnd: now + 29 * 86400, paidCount: 2 }));
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/restore-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${createMockFirebaseIdToken(uid)}`, "Content-Type": "application/json", "CF-Connecting-IP": "10.20.0.62" },
+      body: "{}"
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.restored, true);
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE", "restored:true must mean Firestore is ACTIVE");
+    assert.equal(doc.premium.booleanValue, true);
+    assert.equal(doc.currentPeriodEnd.timestampValue, new Date((now + 29 * 86400) * 1000).toISOString());
+  });
+
+  await test("B2-F006-03: /api/cancel-subscription persists cancelAtPeriodEnd over prior webhook state", async () => {
+    const uid = b2Uid("Cancel63"); const subId = b2SubId("cs"); const payId = b2PayId("cs");
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 2 * 86400, subCreatedSec: now - 2 * 86400 - 600, periodStartSec: now - 2 * 86400, periodEndSec: now + 28 * 86400 });
+    mockRazorpaySubscriptions.set(subId, b2SubscriptionEntity({ id: subId, uid, createdAt: now - 2 * 86400 - 600, currentStart: now - 2 * 86400, currentEnd: now + 28 * 86400 }));
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/cancel-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${createMockFirebaseIdToken(uid)}`, "Content-Type": "application/json", "CF-Connecting-IP": "10.20.0.63" }
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).success, true);
+    const doc = b2Doc(uid);
+    assert.equal(doc.cancelAtPeriodEnd?.booleanValue, true, "cancellation must be persisted, not only reported");
+    assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE", "access remains until period end");
+    assert.equal(doc.premium.booleanValue, true);
+  });
+
+  await test("B2-F006-04: /api/ensure-subscription persists a renewal found on Razorpay after the period ended", async () => {
+    const uid = b2Uid("Ensure64"); const subId = b2SubId("en"); const payId = b2PayId("en");
+    const googleSub = `google_sub_${uid}`;
+    const token = createMockFirebaseIdToken(uid, "refocus-504119", false, googleSub);
+    const now = B2_NOW_SEC();
+    await b2Activate({ uid, subId, payId, eventTimeSec: now - 31 * 86400, subCreatedSec: now - 31 * 86400 - 600, periodStartSec: now - 31 * 86400, periodEndSec: now - 3600 });
+    // Razorpay already advanced to the next cycle (renewal webhook not yet received)
+    mockRazorpaySubscriptions.set(subId, b2SubscriptionEntity({ id: subId, uid, createdAt: now - 31 * 86400 - 600, currentStart: now - 3600, currentEnd: now - 3600 + 30 * 86400, paidCount: 2 }));
+
+    const res = await worker.fetch(new Request("https://refocus.workers.dev/api/ensure-subscription", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json", "CF-Connecting-IP": "10.20.0.64" },
+      body: "{}"
+    }), mockEnv, {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.subscriptionStatus, "ACTIVE");
+    const doc = b2Doc(uid);
+    assert.equal(doc.subscriptionStatus.stringValue, "ACTIVE");
+    assert.equal(doc.currentPeriodEnd.timestampValue, new Date((now - 3600 + 30 * 86400) * 1000).toISOString(), "renewed period must be persisted");
+  });
+
+  await test("B2-UNIT-01: event time is the envelope created_at; staleness ignores updatedAt", async () => {
+    const now = B2_NOW_SEC();
+    const env = b2Envelope("subscription.halted", ["subscription"], {
+      subscription: { entity: { id: "sub_x", created_at: now - 90 * 86400, current_start: now - 30 * 86400 } }
+    }, now - 10);
+    assert.equal(extractAuthoritativeEventTimeMs(null, env), (now - 10) * 1000);
+    assert.equal(extractAuthoritativeEventTimeMs({ created_at: now - 999, updated_at: now - 5 }, env), (now - 10) * 1000, "entity timestamps are ignored");
+    assert.equal(extractAuthoritativeEventTimeMs({ created_at: now }, null), null, "no envelope -> no webhook time");
+    const stored = { lastEventTimestamp: { timestampValue: new Date((now - 100) * 1000).toISOString() }, updatedAt: { timestampValue: new Date(now * 1000).toISOString() } };
+    assert.equal(isEventStale(stored, (now - 10) * 1000), false, "newer than lastEventTimestamp is applied even if older than updatedAt");
+    assert.equal(isEventStale(stored, (now - 100) * 1000), true, "equal activation time is a duplicate");
+    assert.equal(isEventStale(stored, (now - 100) * 1000, { allowEqual: true }), false, "equal-time revocation is applied");
+    assert.equal(isEventStale(stored, (now - 101) * 1000, { allowEqual: true }), true);
+    assert.equal(isEventStale({ updatedAt: { timestampValue: new Date(now * 1000).toISOString() } }, (now - 3600) * 1000), false, "updatedAt alone never makes an event stale");
   });
 
   console.log(`\n========================================`);

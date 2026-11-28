@@ -26,6 +26,7 @@ import com.reeltrak.app.domain.models.AccountAccessInfo
 import com.reeltrak.app.domain.models.AccountStatus
 import com.reeltrak.app.domain.models.ThemeMode
 import com.reeltrak.app.domain.repository.AccountRepository
+import com.reeltrak.app.domain.repository.CouponValidationResult
 import com.reeltrak.app.domain.repository.OnboardingRepository
 import javax.inject.Inject
 
@@ -98,6 +99,20 @@ class SettingsViewModel @Inject constructor(
 
     val counterThemeMode: StateFlow<ThemeMode> = preferencesRepository.counterThemeMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.LIGHT)
+
+    val counterAppearance: StateFlow<com.reeltrak.app.domain.models.CounterAppearance> = preferencesRepository.counterAppearance
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.reeltrak.app.domain.models.CounterAppearance.LIGHT)
+    val waterBubbleEnabled: StateFlow<Boolean> = preferencesRepository.waterBubbleEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val appThemeMode: StateFlow<ThemeMode> = preferencesRepository.appThemeMode
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.SYSTEM)
+
+    val isInstagramTrackingEnabled: StateFlow<Boolean> = preferencesRepository.isInstagramTrackingEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val isYouTubeTrackingEnabled: StateFlow<Boolean> = preferencesRepository.isYouTubeTrackingEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
     private val _isTourCompleted = MutableStateFlow(true)
     val isTourCompleted: StateFlow<Boolean> = _isTourCompleted.asStateFlow()
@@ -267,6 +282,32 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setCounterAppearance(appearance: com.reeltrak.app.domain.models.CounterAppearance) {
+        viewModelScope.launch { preferencesRepository.setCounterAppearance(appearance) }
+    }
+
+    fun setWaterBubbleEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setWaterBubbleEnabled(enabled) }
+    }
+
+    fun setAppThemeMode(mode: ThemeMode) {
+        viewModelScope.launch {
+            preferencesRepository.setAppThemeMode(mode)
+        }
+    }
+
+    fun setInstagramTrackingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setInstagramTrackingEnabled(enabled)
+        }
+    }
+
+    fun setYouTubeTrackingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setYouTubeTrackingEnabled(enabled)
+        }
+    }
+
     fun openSubscriptionPaywall() {
         if (appAuthorizationManager.getOperationalMode() == OperationalMode.UNAUTHENTICATED_FREE) {
             _showLoginRequiredDialog.value = true
@@ -274,22 +315,68 @@ class SettingsViewModel @Inject constructor(
         }
         purchaseService.resetCheckoutState()
         purchaseService.preload()
+        _couponCode.value = ""
+        _couponValidationResult.value = null
         _showSubscriptionPaywall.value = true
     }
 
     fun closeSubscriptionPaywall() {
         _showSubscriptionPaywall.value = false
+        _couponCode.value = ""
+        _couponValidationResult.value = null
         purchaseService.resetCheckoutState()
     }
 
-    fun subscribe(plan: SubscriptionPlan = SubscriptionPlan.MONTHLY) {
+    private val _couponCode = MutableStateFlow("")
+    val couponCode: StateFlow<String> = _couponCode.asStateFlow()
+
+    private val _couponValidationResult = MutableStateFlow<CouponValidationResult?>(null)
+    val couponValidationResult: StateFlow<CouponValidationResult?> = _couponValidationResult.asStateFlow()
+
+    private val _isValidatingCoupon = MutableStateFlow(false)
+    val isValidatingCoupon: StateFlow<Boolean> = _isValidatingCoupon.asStateFlow()
+
+    fun onCouponCodeChanged(code: String) {
+        _couponCode.value = code
+        if (_couponValidationResult.value != null) {
+            _couponValidationResult.value = null
+        }
+    }
+
+    fun applyCoupon(code: String) {
+        val trimmed = code.trim().uppercase()
+        if (trimmed.isBlank() || _isValidatingCoupon.value) return
+        if (_couponValidationResult.value?.isValid == true && _couponValidationResult.value?.code == trimmed) return
+        viewModelScope.launch {
+            _isValidatingCoupon.value = true
+            val res = subscriptionManager.validateCoupon(trimmed)
+            _isValidatingCoupon.value = false
+            res.onSuccess { result ->
+                _couponValidationResult.value = result
+            }.onFailure { err ->
+                _couponValidationResult.value = CouponValidationResult(
+                    isValid = false,
+                    code = trimmed,
+                    error = err.localizedMessage ?: "Failed to validate coupon"
+                )
+            }
+        }
+    }
+
+    fun removeCoupon() {
+        _couponCode.value = ""
+        _couponValidationResult.value = null
+    }
+
+    fun subscribe(plan: SubscriptionPlan = SubscriptionPlan.MONTHLY, couponCode: String? = null) {
         if (appAuthorizationManager.getOperationalMode() == OperationalMode.UNAUTHENTICATED_FREE) {
             _showSubscriptionPaywall.value = false
             _showLoginRequiredDialog.value = true
             return
         }
+        val effectiveCoupon = couponCode ?: _couponValidationResult.value?.takeIf { it.isValid }?.code
         viewModelScope.launch {
-            purchaseService.initiatePurchase(plan)
+            purchaseService.initiatePurchase(plan, effectiveCoupon)
         }
     }
 
@@ -304,7 +391,7 @@ class SettingsViewModel @Inject constructor(
         if (_isRefreshingSubscription.value) return
         viewModelScope.launch {
             _isRefreshingSubscription.value = true
-            subscriptionManager.restoreSubscription()
+            subscriptionManager.refreshSubscription(forceServer = true)
             _isRefreshingSubscription.value = false
         }
     }

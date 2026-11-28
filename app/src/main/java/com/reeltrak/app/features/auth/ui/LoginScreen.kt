@@ -9,29 +9,20 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.ClickableText
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -55,19 +46,19 @@ fun LoginScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val focusManager = LocalFocusManager.current
-
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var passwordVisible by remember { mutableStateOf(false) }
-    var showEmailForm by remember { mutableStateOf(false) }
 
     // Consent Checkbox State - default is false for a new session
     var isConsentAccepted by remember { mutableStateOf(false) }
     var showConsentError by remember { mutableStateOf(false) }
 
+    LaunchedEffect(Unit) {
+        if (uiState is LoginState.FreeMode) {
+            viewModel.resetState()
+        }
+    }
+
     LaunchedEffect(uiState) {
-        if (uiState is LoginState.Success || uiState is LoginState.FreeMode) {
+        if (uiState is LoginState.Success) {
             onNavigateToMain()
         }
     }
@@ -76,8 +67,6 @@ fun LoginScreen(
         AccountRestrictedScreen(
             onTryAnotherAccount = {
                 viewModel.dismissRestrictedState()
-                email = ""
-                password = ""
             }
         )
         return
@@ -95,7 +84,7 @@ fun LoginScreen(
             },
             text = {
                 Text(
-                    text = "This account has been permanently deleted and its data has been purged. You can register a new account to use Re:Focus.",
+                    text = "This account has been permanently deleted and its data has been purged. You can register a new account to use Ticks.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -183,6 +172,7 @@ fun LoginScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 28.dp)
                 .verticalScroll(scrollState),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -215,7 +205,7 @@ fun LoginScreen(
 
             // Minimal Tagline
             Text(
-                text = "Reclaim your attention from endless scrolling.",
+                text = "A calmer relationship with short-form video.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -223,7 +213,7 @@ fun LoginScreen(
 
             Spacer(modifier = Modifier.height(36.dp))
 
-            // Primary Google Sign-In CTA
+            // Option 1: Continue with Google
             GoogleSignInButton(
                 state = uiState,
                 onSignInClick = {
@@ -246,107 +236,35 @@ fun LoginScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Minimal Email Alternative
-            if (!showEmailForm) {
-                Spacer(modifier = Modifier.height(14.dp))
-                TextButton(
-                    onClick = { showEmailForm = true },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Sign in with email",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Option 2: Continue for Free
+            OutlinedButton(
+                onClick = {
+                    viewModel.continueAsFree()
+                    onNavigateToMain()
+                },
+                shape = RoundedCornerShape(14.dp),
+                border = androidx.compose.foundation.BorderStroke(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+                ),
+                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .align(Alignment.CenterHorizontally)
+            ) {
+                Text(
+                    text = "Continue for Free",
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium
                     )
-                }
-            } else {
-                AnimatedVisibility(
-                    visible = showEmailForm,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = email,
-                            onValueChange = { email = it },
-                            label = { Text("Email") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Email,
-                                imeAction = ImeAction.Next
-                            ),
-                            keyboardActions = KeyboardActions(
-                                onNext = { focusManager.moveFocus(FocusDirection.Down) }
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = uiState !is LoginState.Loading
-                        )
-
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = { Text("Password") },
-                            trailingIcon = {
-                                IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                    Icon(
-                                        imageVector = if (passwordVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                        contentDescription = if (passwordVisible) "Hide password" else "Show password"
-                                    )
-                                }
-                            },
-                            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                imeAction = ImeAction.Done
-                            ),
-                            keyboardActions = KeyboardActions(
-                                onDone = {
-                                    focusManager.clearFocus()
-                                    validateConsentAndProceed {
-                                        viewModel.signInWithEmailPassword(email, password)
-                                    }
-                                }
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = uiState !is LoginState.Loading
-                        )
-
-                        Button(
-                            onClick = {
-                                focusManager.clearFocus()
-                                validateConsentAndProceed {
-                                    viewModel.signInWithEmailPassword(email, password)
-                                }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            enabled = uiState !is LoginState.Loading
-                        ) {
-                            if (uiState is LoginState.Loading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Text("Sign In", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                }
+                )
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             // Unobtrusive Terms of Service & Privacy Policy Consent Row
             Row(
@@ -360,6 +278,9 @@ fun LoginScreen(
                         if (checked) {
                             showConsentError = false
                         }
+                    },
+                    modifier = Modifier.semantics {
+                        contentDescription = "I agree to the Terms of Service and Privacy Policy"
                     },
                     colors = CheckboxDefaults.colors(
                         checkedColor = MaterialTheme.colorScheme.primary,
@@ -472,23 +393,6 @@ fun LoginScreen(
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-            TextButton(
-                onClick = {
-                    viewModel.continueAsFree()
-                    onNavigateToMain()
-                },
-                modifier = Modifier.align(Alignment.CenterHorizontally)
-            ) {
-                Text(
-                    text = "Continue with Free Mode",
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                        fontWeight = FontWeight.Medium
-                    )
                 )
             }
 

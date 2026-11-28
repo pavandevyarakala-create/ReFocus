@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Include all application files by default (Room databases, shared settings) -->
+    <include domain="database" path="." />
+    <include domain="file" path="." />
+    <include domain="sharedpref" path="." />
+
+    <!-- Exclude onboarding-specific DataStore, markers and temporary states -->
+    <exclude domain="file" path="datastore/onboarding_prefs.preferences_pb" />
+    <exclude domain="file" path="onboarding_prefs.preferences_pb" />
+    <exclude domain="file" path="installation_completed.marker" />
+    <exclude domain="sharedpref" path="onboarding_prefs.xml" />
+</full-backup-content>

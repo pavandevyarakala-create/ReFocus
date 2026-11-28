@@ -20,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -35,8 +36,11 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.reeltrak.app.R
+import com.reeltrak.app.core.ui.theme.MichromaFontFamily
 import com.reeltrak.app.core.ui.theme.SoraFontFamily
+import com.reeltrak.app.core.ui.theme.isReducedMotionPreferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 
 /**
@@ -46,14 +50,14 @@ import kotlinx.coroutines.launch
  * 1. 0ms: "by FOCRAMEX" footer is stationary and visible from the very first frame.
  * 2. 0–480ms: Crescent Moon Clock at top right reveals with graceful scale & fade (480ms).
  * 3. 160–680ms: Leaping figure sweeps upward along reach trajectory with smooth overshoot inertia (520ms).
- * 4. 540–880ms: Re:Focus wordmark fades & slides in horizontally (340ms).
+ * 4. 540–880ms: Wordmark fades & slides in horizontally (340ms).
  * 5. 880–1950ms (~1.07s): Complete official logo + stationary "by FOCRAMEX" hold statically.
  * 6. 1950ms: Calls onSplashFinished() to transition cleanly into the main app over 300ms fade.
  *
  * Visual Layout & Positioning:
  * - Center Logo: Offset slightly upward by -24dp for refined optical balance.
  * - Footer "by FOCRAMEX": Raised noticeably upward (80dp bottom padding from navigation bar).
- * - Typography: Harmonized geometric typography matching Re:Focus brand system.
+ * - Typography: Harmonized geometric typography matching brand system.
  */
 @Composable
 fun ReFocusSplashScreen(
@@ -79,36 +83,58 @@ fun ReFocusSplashScreen(
     val wordmarkOffset = remember { Animatable(wordmarkInitialOffsetPx) }
 
     val overshootInterpolator = remember { OvershootInterpolator(1.15f) }
+    val reduceMotion = isReducedMotionPreferred()
 
-    LaunchedEffect(Unit) {
-        // 1. Clock Reveal at top right
-        launch {
-            clockAlpha.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-            )
+    LaunchedEffect(reduceMotion) {
+        // Wait for the window surface to attach and paint the initial frame so slow cold starts
+        // never skip straight past the reveal on an unrendered canvas.
+        withFrameNanos { }
+        withFrameNanos { }
+
+        if (reduceMotion) {
+            clockAlpha.snapTo(1f)
+            clockScale.snapTo(1f)
+            figureAlpha.snapTo(1f)
+            figureOffsetY.snapTo(0f)
+            figureOffsetX.snapTo(0f)
+            figureScale.snapTo(1f)
+            wordmarkAlpha.snapTo(1f)
+            wordmarkOffset.snapTo(0f)
+            delay(500)
+            onSplashFinished()
+            return@LaunchedEffect
         }
-        launch {
-            clockScale.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-            )
+
+        // 1. Clock Reveal at top right (260ms)
+        val clockJob = launch {
+            launch {
+                clockAlpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
+                )
+            }
+            launch {
+                clockScale.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                )
+            }
         }
 
         // 2. Leaping Figure sweep into reaching pose
-        launch {
-            delay(160)
+        val figureJob = launch {
+            delay(80)
             launch {
                 figureAlpha.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 400, easing = FastOutSlowInEasing)
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
                 )
             }
             launch {
                 figureOffsetY.animateTo(
                     targetValue = 0f,
                     animationSpec = tween(
-                        durationMillis = 520,
+                        durationMillis = 280,
                         easing = { fraction -> overshootInterpolator.getInterpolation(fraction) }
                     )
                 )
@@ -117,7 +143,7 @@ fun ReFocusSplashScreen(
                 figureOffsetX.animateTo(
                     targetValue = 0f,
                     animationSpec = tween(
-                        durationMillis = 520,
+                        durationMillis = 280,
                         easing = { fraction -> overshootInterpolator.getInterpolation(fraction) }
                     )
                 )
@@ -126,32 +152,34 @@ fun ReFocusSplashScreen(
                 figureScale.animateTo(
                     targetValue = 1f,
                     animationSpec = tween(
-                        durationMillis = 520,
+                        durationMillis = 280,
                         easing = { fraction -> overshootInterpolator.getInterpolation(fraction) }
                     )
                 )
             }
         }
 
-        // 3. Wordmark Fade & Slide In (540ms - 880ms)
-        launch {
-            delay(540)
+        // 3. Wordmark Fade & Slide In (220ms - 460ms)
+        val wordmarkJob = launch {
+            delay(220)
             launch {
                 wordmarkAlpha.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing)
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
                 )
             }
             launch {
                 wordmarkOffset.animateTo(
                     targetValue = 0f,
-                    animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing)
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
                 )
             }
         }
 
-        // 4. Hold finished branding statically until 1950ms
-        delay(1950)
+        // 4. Guarantee the full lockup completes and paints cleanly before cross-fading out
+        joinAll(clockJob, figureJob, wordmarkJob)
+        withFrameNanos { }
+        delay(480)
         onSplashFinished()
     }
 
@@ -161,7 +189,7 @@ fun ReFocusSplashScreen(
             .background(backgroundColor),
         contentAlignment = Alignment.Center
     ) {
-        // Center: Re:Focus Logo & Wordmark (raised by -24dp for optical vertical balance)
+        // Center: Logo & Wordmark (raised by -24dp for optical vertical balance)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
@@ -169,7 +197,7 @@ fun ReFocusSplashScreen(
                 .padding(horizontal = 24.dp)
                 .offset(y = (-24).dp)
         ) {
-            // Official Re:Focus Dynamic Logo Icon
+            // Official Dynamic Logo Icon
             val iconSize = 72.dp
             Box(
                 modifier = Modifier.size(iconSize),
@@ -207,15 +235,18 @@ fun ReFocusSplashScreen(
                 )
             }
 
-            // Wordmark: Re:Focus brand typography mask
-            val wordmarkHeight = 22.dp
-            Image(
-                painter = painterResource(id = R.drawable.ic_refocus_wordmark),
-                contentDescription = "Re:Focus",
-                colorFilter = ColorFilter.tint(contentColor),
+            // Wordmark: Animated title text preserving the exact Michroma treatment of the original Re:Focus wordmark
+            Text(
+                text = "Ticks",
+                fontFamily = MichromaFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 24.sp,
+                letterSpacing = 0.6.sp,
+                maxLines = 1,
+                softWrap = false,
+                color = contentColor,
                 modifier = Modifier
                     .padding(start = 12.dp)
-                    .height(wordmarkHeight)
                     .graphicsLayer {
                         translationX = wordmarkOffset.value
                         alpha = wordmarkAlpha.value

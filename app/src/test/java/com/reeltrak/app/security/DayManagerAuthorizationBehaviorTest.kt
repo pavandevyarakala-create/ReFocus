@@ -50,7 +50,7 @@ class DayManagerAuthorizationBehaviorTest {
 
     companion object {
         const val TEST_UID = "user_auth_behavior_123"
-        const val TEST_DIGEST = AppIntegrityManager.DEV_TEST_INTEGRITY_DIGEST
+        const val TEST_DIGEST = AppIntegrityManager.EXPECTED_PLAY_INTEGRITY_DIGEST
         const val BASE_TIME_MS = 1756720800000L // 2025-09-01T10:00:00Z
 
         const val TEST_PRIVATE_KEY_PKCS8 =
@@ -190,6 +190,15 @@ class DayManagerAuthorizationBehaviorTest {
         override suspend fun setNotificationsEnabled(enabled: Boolean) {}
         override val counterThemeMode: Flow<ThemeMode> = MutableStateFlow(ThemeMode.DARK)
         override suspend fun setCounterThemeMode(mode: ThemeMode) {}
+        private val _appThemeMode = MutableStateFlow(ThemeMode.LIGHT)
+        override val appThemeMode: Flow<ThemeMode> = _appThemeMode
+        override suspend fun setAppThemeMode(mode: ThemeMode) { _appThemeMode.value = mode }
+        private val _isInstagramTrackingEnabled = MutableStateFlow(true)
+        override val isInstagramTrackingEnabled: Flow<Boolean> = _isInstagramTrackingEnabled
+        override suspend fun setInstagramTrackingEnabled(enabled: Boolean) { _isInstagramTrackingEnabled.value = enabled }
+        private val _isYouTubeTrackingEnabled = MutableStateFlow(true)
+        override val isYouTubeTrackingEnabled: Flow<Boolean> = _isYouTubeTrackingEnabled
+        override suspend fun setYouTubeTrackingEnabled(enabled: Boolean) { _isYouTubeTrackingEnabled.value = enabled }
         override val authSession: Flow<com.reeltrak.app.core.auth.UserAuthData?> = MutableStateFlow(null)
         override suspend fun saveAuthSession(userData: com.reeltrak.app.core.auth.UserAuthData) {}
         override suspend fun clearAuthSession() {}

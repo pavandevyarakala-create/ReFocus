@@ -580,6 +580,217 @@ class SubscriptionModelTest {
         val tsEmpty = CloudSubscriptionDto.parseTimestamp("")
         assertEquals(null, tsEmpty)
     }
+
+    @Test
+    fun `test introductory access period grants ACTIVE access state and flags isIntroductoryAccess`() {
+        val now = System.currentTimeMillis()
+        val introEnd = now + TimeUnit.DAYS.toMillis(7)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            subscriptionId = "sub_intro_123",
+            currentPeriodStart = ts(now),
+            currentPeriodEnd = ts(introEnd),
+            isIntroductoryAccess = true,
+            renewalCount = 0,
+            premium = true
+        )
+
+        val domain = dto.toDomain(now)
+        assertEquals(SubscriptionStatus.ACTIVE, domain.status)
+        assertEquals(AccessState.ACTIVE, domain.accessState)
+        assertTrue(domain.isUnlocked)
+        assertTrue(domain.isIntroductoryAccess)
+        assertEquals(0, domain.renewalCount)
+        assertEquals(3900L, domain.effectiveRenewalAmountPaise)
+    }
+
+    @Test
+    fun `test coupon applied with renewalCount under 3 computes 1900 paise renewal amount`() {
+        val now = System.currentTimeMillis()
+        val validFuture = now + TimeUnit.DAYS.toMillis(30)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            subscriptionId = "sub_coupon_123",
+            currentPeriodStart = ts(now),
+            currentPeriodEnd = ts(validFuture),
+            couponCode = "REFOCUS10",
+            renewalCount = 1,
+            premium = true
+        )
+
+        val domain = dto.toDomain(now)
+        assertEquals(SubscriptionPlan.MONTHLY, domain.plan)
+        assertEquals("₹39/Month", domain.plan.displayName)
+        assertTrue(domain.isCouponApplied)
+        assertEquals("REFOCUS10", domain.appliedCouponCode)
+        assertEquals(1, domain.renewalCount)
+        assertEquals(1900L, domain.effectiveRenewalAmountPaise)
+    }
+
+    @Test
+    fun `test coupon applied with renewalCount 3 or higher renews at 2900 paise promotional base amount`() {
+        val now = System.currentTimeMillis()
+        val validFuture = now + TimeUnit.DAYS.toMillis(30)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            subscriptionId = "sub_coupon_expired_discount",
+            currentPeriodStart = ts(now),
+            currentPeriodEnd = ts(validFuture),
+            couponCode = "REFOCUS10",
+            renewalCount = 3,
+            premium = true
+        )
+
+        val domain = dto.toDomain(now)
+        assertTrue(domain.isCouponApplied)
+        assertEquals(3, domain.renewalCount)
+        assertEquals(2900L, domain.effectiveRenewalAmountPaise)
+    }
+
+    @Test
+    fun `test standard monthly plan resolves to MONTHLY plan and 3900 paise without coupon`() {
+        val now = System.currentTimeMillis()
+        val validFuture = now + TimeUnit.DAYS.toMillis(30)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            subscriptionId = "sub_std_123",
+            currentPeriodStart = ts(now),
+            currentPeriodEnd = ts(validFuture),
+            premium = true
+        )
+
+        val domain = dto.toDomain(now)
+        assertEquals(SubscriptionPlan.MONTHLY, domain.plan)
+        assertEquals("₹39/Month", domain.plan.displayName)
+        assertEquals(3900L, domain.effectiveRenewalAmountPaise)
+        assertFalse(domain.isCouponApplied)
+    }
+
+    @Test
+    fun `test standard yearly plan resolves to YEARLY plan and 34900 paise without coupon`() {
+        val now = System.currentTimeMillis()
+        val validFuture = now + TimeUnit.DAYS.toMillis(365)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_yearly",
+            subscriptionId = "sub_yearly_std_123",
+            currentPeriodStart = ts(now),
+            currentPeriodEnd = ts(validFuture),
+            premium = true
+        )
+
+        val domain = dto.toDomain(now)
+        assertEquals(SubscriptionPlan.YEARLY, domain.plan)
+        assertEquals("₹349/Year", domain.plan.displayName)
+        assertEquals(34900L, domain.effectiveRenewalAmountPaise)
+        assertFalse(domain.isCouponApplied)
+    }
+
+    @Test
+    fun `test promotional yearly plan resolves to YEARLY plan and 24900 paise with coupon`() {
+        val now = System.currentTimeMillis()
+        val validFuture = now + TimeUnit.DAYS.toMillis(365)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_yearly",
+            subscriptionId = "sub_yearly_promo_123",
+            currentPeriodStart = ts(now),
+            currentPeriodEnd = ts(validFuture),
+            couponCode = "SAVE100",
+            premium = true
+        )
+
+        val domain = dto.toDomain(now)
+        assertEquals(SubscriptionPlan.YEARLY, domain.plan)
+        assertEquals("₹349/Year", domain.plan.displayName)
+        assertTrue(domain.isCouponApplied)
+        assertEquals(24900L, domain.effectiveRenewalAmountPaise)
+    }
+
+    @Test
+    fun `test brand new account with no prior subscription or trial has isTrialEligible true`() {
+        val info = SubscriptionInfo.LOCKED_DEFAULT
+        assertTrue("Brand new account must be eligible for the 7-day trial", info.isTrialEligible)
+        assertFalse(info.trialConsumed)
+    }
+
+    @Test
+    fun `test account with trialConsumed true has isTrialEligible false`() {
+        val info = SubscriptionInfo(
+            status = SubscriptionStatus.NONE,
+            trialConsumed = true
+        )
+        assertFalse("Trial-consumed account must not be trial eligible", info.isTrialEligible)
+    }
+
+    @Test
+    fun `test active trial user has isTrialEligible false`() {
+        val now = System.currentTimeMillis()
+        val info = SubscriptionInfo(
+            status = SubscriptionStatus.TRIAL,
+            trialStart = now - TimeUnit.DAYS.toMillis(2),
+            trialEnd = now + TimeUnit.DAYS.toMillis(5),
+            isIntroductoryAccess = true,
+            trialConsumed = true,
+            accessState = AccessState.TRIAL
+        )
+        assertFalse("Active trial user must not be offered another trial", info.isTrialEligible)
+    }
+
+    @Test
+    fun `test expired trial user has isTrialEligible false`() {
+        val now = System.currentTimeMillis()
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "EXPIRED",
+            trialStart = ts(now - TimeUnit.DAYS.toMillis(10)),
+            trialEnd = ts(now - TimeUnit.DAYS.toMillis(3)),
+            trialConsumed = true
+        )
+        val domain = dto.toDomain(now)
+        assertTrue(domain.trialConsumed)
+        assertFalse("Expired trial user must not be offered trial again", domain.isTrialEligible)
+    }
+
+    @Test
+    fun `test active paid subscriber has isTrialEligible false`() {
+        val now = System.currentTimeMillis()
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            currentPeriodStart = ts(now),
+            currentPeriodEnd = ts(now + TimeUnit.DAYS.toMillis(30)),
+            premium = true
+        )
+        val domain = dto.toDomain(now)
+        assertTrue("Active subscriber has consumed trial", domain.trialConsumed)
+        assertFalse("Active subscriber must never receive trial offer", domain.isTrialEligible)
+    }
+
+    @Test
+    fun `test cancelled subscription user retains trialConsumed true and isTrialEligible false`() {
+        val now = System.currentTimeMillis()
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "CANCELLED",
+            planId = "plan_monthly",
+            currentPeriodStart = ts(now - TimeUnit.DAYS.toMillis(15)),
+            currentPeriodEnd = ts(now + TimeUnit.DAYS.toMillis(15)),
+            cancelAtPeriodEnd = true,
+            premium = true
+        )
+        val domain = dto.toDomain(now)
+        assertTrue(domain.trialConsumed)
+        assertFalse("Cancelled subscriber must never receive trial offer", domain.isTrialEligible)
+    }
 }
 
 

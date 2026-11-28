@@ -104,15 +104,15 @@ This deep audit rigorously examined the entire backend attack surface:
           const val = razorpayKeySecret.value();
           if (val) return val;
       } catch (_) {}
-      return process.env.RAZORPAY_KEY_SECRET || "MvcuJz39QJsQXGf0cPSvfgib";
+      return process.env.RAZORPAY_KEY_SECRET || "[REDACTED_RAZORPAY_TEST_KEY_SECRET]";
   }
   ```
 - **Security Impact:**
-  The production/test secret key `MvcuJz39QJsQXGf0cPSvfgib` is embedded in plaintext in source code. Anyone with access to the repo or deployed artifact can generate valid HMAC-SHA256 signatures for arbitrary payment IDs, issue unauthorized refunds, or forge payment confirmations.
+  The production/test secret key `[REDACTED_RAZORPAY_TEST_KEY_SECRET]` is embedded in plaintext in source code. Anyone with access to the repo or deployed artifact can generate valid HMAC-SHA256 signatures for arbitrary payment IDs, issue unauthorized refunds, or forge payment confirmations.
 - **Realistic Attack Scenario:**
   An attacker reads the hardcoded secret from leaked source or repository history, generates a fake payment ID, computes `HMAC_SHA256("order_xxx|pay_fake", secret)`, and submits it to `/verifyRazorpayPayment` (or the Cloudflare Worker if using the same key).
 - **Exploitability:** **Directly Exploitable**.
-- **Evidence:** Literal string `"MvcuJz39QJsQXGf0cPSvfgib"` on Line 28 of `functions/index.js` and in `.env`.
+- **Evidence:** Literal string `"[REDACTED_RAZORPAY_TEST_KEY_SECRET]"` on Line 28 of `functions/index.js` and in `.env`.
 - **Recommended Fix:**
   1. Rotate key immediately in Razorpay Dashboard.
   2. Remove fallback string completely.

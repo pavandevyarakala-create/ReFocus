@@ -28,7 +28,7 @@ import com.reeltrak.app.R
 import com.reeltrak.app.core.update.AppUpdateStatus
 
 /**
- * Strict, non-dismissible Mandatory Update Screen for Re:Focus.
+ * Strict, non-dismissible Mandatory Update Screen for Ticks.
  *
  * Rules:
  * - Covers the entire UI hierarchy.
@@ -87,7 +87,7 @@ fun MandatoryUpdateScreen(
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_refocus_icon),
-                    contentDescription = "Re:Focus",
+                    contentDescription = "Ticks",
                     modifier = Modifier.size(56.dp)
                 )
             }
@@ -96,7 +96,7 @@ fun MandatoryUpdateScreen(
 
             // Title
             Text(
-                text = "A new version of Re:Focus is available.",
+                text = "A new version of Ticks is available.",
                 style = MaterialTheme.typography.headlineMedium.copy(
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 24.sp,
@@ -110,7 +110,7 @@ fun MandatoryUpdateScreen(
 
             // Body explanation
             Text(
-                text = "Update now to continue using Re:Focus. This mandatory release includes essential stability improvements and accurate reel tracking updates.",
+                text = "Update now to continue using Ticks. This mandatory release includes essential stability improvements and accurate reel tracking updates.",
                 style = MaterialTheme.typography.bodyMedium.copy(
                     lineHeight = 22.sp
                 ),
@@ -141,7 +141,7 @@ fun MandatoryUpdateScreen(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = "The update was not completed. Re:Focus remains locked until updated via Google Play.",
+                            text = "The update was not completed. Ticks remains locked until updated via Google Play.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
@@ -199,10 +199,9 @@ fun MandatoryUpdateScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "UPDATE NOW",
+                        text = "Update now",
                         style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
+                            fontWeight = FontWeight.SemiBold
                         )
                     )
                 }

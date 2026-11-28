@@ -119,7 +119,9 @@ class Phase4ClientReleaseSecurityTest {
         assertNotNull("AndroidManifest.xml must exist", manifestFile)
 
         val content = manifestFile!!.readText()
-        assertTrue("allowBackup must be explicitly false", content.contains("android:allowBackup=\"false\""))
+        assertTrue("allowBackup must be explicitly true with granular backup rules", content.contains("android:allowBackup=\"true\""))
+        assertTrue("fullBackupContent must reference @xml/backup_rules", content.contains("android:fullBackupContent=\"@xml/backup_rules\""))
+        assertTrue("dataExtractionRules must reference @xml/data_extraction_rules", content.contains("android:dataExtractionRules=\"@xml/data_extraction_rules\""))
         assertTrue("networkSecurityConfig must be referenced", content.contains("android:networkSecurityConfig=\"@xml/network_security_config\""))
         assertFalse("usesCleartextTraffic must not be set to true in manifest", content.contains("android:usesCleartextTraffic=\"true\""))
     }

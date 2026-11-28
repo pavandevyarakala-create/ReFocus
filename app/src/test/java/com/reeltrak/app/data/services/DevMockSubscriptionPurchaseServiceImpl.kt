@@ -17,8 +17,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Development & testing implementation of SubscriptionPurchaseService & MockSubscriptionController.
@@ -29,8 +27,7 @@ import javax.inject.Singleton
  * (/users/{uid}/subscription/status) and NEVER corrupts real user subscription records.
  * In release builds, all simulation functionality is disabled and rejected.
  */
-@Singleton
-class DevMockSubscriptionPurchaseServiceImpl @Inject constructor() : SubscriptionPurchaseService, MockSubscriptionController {
+class DevMockSubscriptionPurchaseServiceImpl : SubscriptionPurchaseService, MockSubscriptionController {
 
     private val TAG = "DevMockSubscription"
 
@@ -52,7 +49,7 @@ class DevMockSubscriptionPurchaseServiceImpl @Inject constructor() : Subscriptio
         }
     }
 
-    override suspend fun initiatePurchase(plan: SubscriptionPlan) {
+    override suspend fun initiatePurchase(plan: SubscriptionPlan, couponCode: String?) {
         if (!BuildConfig.DEBUG) {
             _checkoutState.value = CheckoutState.Error("Simulations disabled in release builds.")
             return
@@ -90,6 +87,13 @@ class DevMockSubscriptionPurchaseServiceImpl @Inject constructor() : Subscriptio
 
     override fun resetCheckoutState() {
         _checkoutState.value = CheckoutState.Idle
+    }
+
+    override fun isPaymentActive(): Boolean {
+        val state = _checkoutState.value
+        return state is CheckoutState.CreatingOrder ||
+                state is CheckoutState.CheckoutInProgress ||
+                state is CheckoutState.Verifying
     }
 
     override suspend fun simulateStartTrial(daysRemaining: Int): Result<Unit> = withContext(Dispatchers.IO) {

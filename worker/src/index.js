@@ -24,13 +24,30 @@
  * - Permanent purge of Firestore user data and Identity Toolkit user records
  */
 
+import {
+  authenticateAdminRequest,
+  normalizeCouponDoc,
+  buildCouponFirestoreFields,
+  incrementCouponCounters,
+  recordCouponApplication,
+  recordCouponPaymentInitiation,
+  markCouponRedemptionClaimed,
+  markCouponRedemptionFailed,
+  markCouponRedemptionRefunded,
+  normalizeRedemptionDoc,
+  computeCouponAnalytics,
+  redemptionsToCsv
+} from "./couponSystem.js";
+
 // ---------------------------------------------------------------------------
 // CONFIGURATION & ALLOWED ORIGINS
 // ---------------------------------------------------------------------------
 
 const ALLOWED_ORIGINS = [
   "https://refocus-app.firebaseapp.com",
-  "https://refocus-504119.web.app"
+  "https://refocus-504119.web.app",
+  "http://localhost:8000",
+  "http://127.0.0.1:8000"
 ];
 
 // Cache for Google JWKS public certificates
@@ -41,6 +58,20 @@ const JWKS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 // Cache for Firebase App Check JWKS
 let appCheckJwksCache = null;
 let appCheckJwksCacheTime = 0;
+let appCheckJwksFetchPromise = null;
+
+// Authoritative Firebase Android App IDs per environment
+const FIREBASE_APP_ID_PROD = "1:524118238647:android:1af37f98b1c1b75dce3432";
+const FIREBASE_APP_ID_STAGING = "1:555742442250:android:106fbae6733df0aaf5c0f3";
+
+function getExpectedFirebaseAppId(env) {
+  if (env?.FIREBASE_APP_ID) return env.FIREBASE_APP_ID.trim();
+  const environment = env?.ENVIRONMENT || "production";
+  if (environment === "staging" || env?.FIREBASE_PROJECT_ID === "refocusstaging") {
+    return FIREBASE_APP_ID_STAGING;
+  }
+  return FIREBASE_APP_ID_PROD;
+}
 
 // Cache for Google OAuth2 Access Token (Service Account)
 let serviceAccountTokenCache = null;
@@ -49,9 +80,67 @@ let serviceAccountTokenExpiry = 0;
 // Backup 24-Hour Restriction Window (Server-Authoritative)
 const BACKUP_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
 
-// Authoritative Razorpay Plan Pricing & Currency Constants (Monthly Autopay: ₹79/month)
-const EXPECTED_PLAN_AMOUNT_PAISE = 7900;
+// Authoritative Razorpay Plan Pricing & Currency Constants:
+// - Introductory trial: ₹2 (200 paise, 7 days)
+// - Standard Monthly plan: ₹39/month (3900 paise indefinitely)
+// - Standard Yearly plan: ₹349/year (34900 paise indefinitely)
+// - Promotional Monthly plan: ₹29/month base (2900 paise), discounted to ₹19/month (1900 paise) for first 3 cycles, then ₹29/month indefinitely
+// - Promotional Yearly plan: ₹249/year indefinitely for every renewal (24900 paise)
+const INTRODUCTORY_TRIAL_AMOUNT_PAISE = 200;
+const STANDARD_PLAN_AMOUNT_PAISE = 3900;
+const STANDARD_YEARLY_PLAN_AMOUNT_PAISE = 34900;
+const PROMOTIONAL_BASE_PLAN_AMOUNT_PAISE = 2900;
+const PROMOTIONAL_DISCOUNTED_PLAN_AMOUNT_PAISE = 1900;
+const PROMOTIONAL_YEARLY_PLAN_AMOUNT_PAISE = 24900;
+const PROMOTIONAL_YEARLY_BASE_PLAN_AMOUNT_PAISE = 24900; // Alias for backward compatibility
+const PROMOTIONAL_YEARLY_DISCOUNTED_PLAN_AMOUNT_PAISE = 24900; // Alias for backward compatibility
+const EXPECTED_PLAN_AMOUNT_PAISE = 3900; // Alias for backward compatibility
+const PROMOTIONAL_PLAN_AMOUNT_PAISE = 1900; // Alias for backward compatibility
 const EXPECTED_PLAN_CURRENCY = "INR";
+
+// ---------------------------------------------------------------------------
+// COUPON DEFINITIONS & CONFIGURATION REGISTRY
+// Centralized, immutable in-memory registry of all valid promotional coupons.
+// Production definitions are strictly authoritative and require no database lookups.
+// ---------------------------------------------------------------------------
+const COUPONS = Object.freeze({
+  "PROMO19": Object.freeze({
+    code: "PROMO19",
+    active: true,
+    description: "₹19/month for 3 months, then ₹29/month, or ₹249/year indefinitely",
+    discountPaise: 2000,
+    discountCycles: 3,
+    introAmountPaise: 1900,
+    renewalAmountPaise: 2900,
+    standardAmountPaise: 3900,
+    yearlyIntroAmountPaise: 24900,
+    yearlyRenewalAmountPaise: 24900,
+    yearlyStandardAmountPaise: 34900,
+    planId: null,
+    offerId: null,
+    expiresAt: null,
+    maxRedemptions: 0,
+    perUserLimit: 1
+  }),
+  "PROMOYEAR": Object.freeze({
+    code: "PROMOYEAR",
+    active: true,
+    description: "₹249/year promotional plan indefinitely, or ₹19/month for 3 months then ₹29/month",
+    discountPaise: 2000,
+    discountCycles: 3,
+    introAmountPaise: 1900,
+    renewalAmountPaise: 2900,
+    standardAmountPaise: 3900,
+    yearlyIntroAmountPaise: 24900,
+    yearlyRenewalAmountPaise: 24900,
+    yearlyStandardAmountPaise: 34900,
+    planId: null,
+    offerId: null,
+    expiresAt: null,
+    maxRedemptions: 0,
+    perUserLimit: 1
+  })
+});
 
 // ---------------------------------------------------------------------------
 // 1. SECURITY HEADERS & CORS HELPERS
@@ -71,7 +160,7 @@ function getCorsHeaders(request) {
 
   if (origin && ALLOWED_ORIGINS.includes(origin)) {
     headers["Access-Control-Allow-Origin"] = origin;
-    headers["Access-Control-Allow-Methods"] = "POST, GET, OPTIONS";
+    headers["Access-Control-Allow-Methods"] = "POST, GET, PATCH, PUT, OPTIONS";
     headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Razorpay-Signature, X-Firebase-AppCheck, X-Client-Timestamp";
     headers["Access-Control-Max-Age"] = "86400";
     headers["Vary"] = "Origin";
@@ -364,73 +453,149 @@ async function authenticateRequest(request, env) {
   return await verifyFirebaseIdToken(token, projectId);
 }
 
-async function getFirebaseAppCheckKeys() {
+async function getFirebaseAppCheckKeys(forceRefresh = false) {
   const now = Date.now();
-  if (appCheckJwksCache && now - appCheckJwksCacheTime < JWKS_CACHE_TTL_MS) {
+  if (!forceRefresh && appCheckJwksCache && now - appCheckJwksCacheTime < JWKS_CACHE_TTL_MS) {
     return appCheckJwksCache;
   }
 
-  const res = await fetch("https://firebaseappcheck.googleapis.com/v1/jwks");
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Firebase App Check JWKS: ${res.status}`);
+  // Prevent thundering-herd on concurrent key rotation / cache expiry
+  if (appCheckJwksFetchPromise) {
+    return appCheckJwksFetchPromise;
   }
 
-  const data = await res.json();
-  appCheckJwksCache = data.keys;
-  appCheckJwksCacheTime = now;
-  return appCheckJwksCache;
+  appCheckJwksFetchPromise = (async () => {
+    try {
+      const res = await fetch("https://firebaseappcheck.googleapis.com/v1/jwks");
+      if (!res.ok) {
+        throw new Error(`Failed to fetch Firebase App Check JWKS: ${res.status}`);
+      }
+      const data = await res.json();
+      appCheckJwksCache = data.keys;
+      appCheckJwksCacheTime = Date.now();
+      return appCheckJwksCache;
+    } finally {
+      appCheckJwksFetchPromise = null;
+    }
+  })();
+
+  return appCheckJwksFetchPromise;
 }
 
-async function verifyFirebaseAppCheckToken(appCheckToken, projectNumber, projectId) {
+async function verifyFirebaseAppCheckToken(appCheckToken, projectNumber, projectId, env) {
   if (!appCheckToken || typeof appCheckToken !== "string") {
-    return false;
+    return { valid: false, reason: "MISSING_TOKEN" };
   }
 
   if (!projectNumber || typeof projectNumber !== "string") {
-    return false;
+    return { valid: false, reason: "SERVER_CONFIG_MISSING_PROJECT_NUMBER" };
   }
 
   const parts = appCheckToken.split(".");
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) {
+    return { valid: false, reason: "INVALID_FORMAT" };
+  }
 
   try {
     const header = decodeJwtPayload(parts[0]);
     const payload = decodeJwtPayload(parts[1]);
 
-    if (header.alg !== "RS256") return false;
+    if (!header || typeof header !== "object" || !payload || typeof payload !== "object") {
+      return { valid: false, reason: "INVALID_PAYLOAD_OR_HEADER" };
+    }
 
-    const keys = await getFirebaseAppCheckKeys();
-    const keyObj = keys.find(k => k.kid === header.kid);
-    if (!keyObj) return false;
+    if (header.alg !== "RS256") {
+      return { valid: false, reason: "INVALID_ALGORITHM" };
+    }
 
-    const cryptoKey = await crypto.subtle.importKey(
-      "jwk",
-      keyObj,
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-      false,
-      ["verify"]
-    );
+    if (header.typ !== "JWT") {
+      return { valid: false, reason: "INVALID_TYP" };
+    }
+
+    if (!header.kid || typeof header.kid !== "string") {
+      return { valid: false, reason: "MISSING_KEY_ID" };
+    }
+
+    let keys;
+    try {
+      keys = await getFirebaseAppCheckKeys(false);
+    } catch (err) {
+      return { valid: false, reason: "JWKS_FETCH_ERROR" };
+    }
+
+    let keyObj = Array.isArray(keys) ? keys.find(k => k.kid === header.kid) : null;
+    if (!keyObj) {
+      // Rotate / refresh JWKS once on unknown kid to safely handle key rotation
+      try {
+        keys = await getFirebaseAppCheckKeys(true);
+        keyObj = Array.isArray(keys) ? keys.find(k => k.kid === header.kid) : null;
+      } catch (err) {
+        return { valid: false, reason: "JWKS_FETCH_ERROR" };
+      }
+      if (!keyObj) {
+        return { valid: false, reason: "UNKNOWN_KEY_ID" };
+      }
+    }
+
+    let cryptoKey;
+    try {
+      cryptoKey = await crypto.subtle.importKey(
+        "jwk",
+        keyObj,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"]
+      );
+    } catch (err) {
+      return { valid: false, reason: "KEY_IMPORT_FAILED" };
+    }
 
     const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
     const signature = base64UrlDecode(parts[2]);
 
-    const isValid = await crypto.subtle.verify(
+    const isValidSig = await crypto.subtle.verify(
       "RSASSA-PKCS1-v1_5",
       cryptoKey,
       signature,
       signedData
     );
 
-    if (!isValid) return false;
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (payload.exp && payload.exp < nowSec) return false;
-
-    const expectedIssuer = `https://firebaseappcheck.googleapis.com/${projectNumber}`;
-    if (payload.iss !== expectedIssuer) {
-      return false;
+    if (!isValidSig) {
+      return { valid: false, reason: "INVALID_SIGNATURE" };
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
+    const CLOCK_SKEW_SEC = 300; // 5 minutes tolerance
+
+    // exp validation: must be present, numeric, and unexpired
+    if (typeof payload.exp !== "number" || isNaN(payload.exp)) {
+      return { valid: false, reason: "MISSING_EXP" };
+    }
+    if (payload.exp < nowSec) {
+      return { valid: false, reason: "EXPIRED_TOKEN" };
+    }
+
+    // iat validation: must not be in future (> 5 min)
+    if (typeof payload.iat === "number") {
+      if (payload.iat > (nowSec + CLOCK_SKEW_SEC)) {
+        return { valid: false, reason: "FUTURE_IAT" };
+      }
+    }
+
+    // nbf validation: if present, cannot be valid in the future beyond skew
+    if (typeof payload.nbf === "number") {
+      if (payload.nbf > (nowSec + CLOCK_SKEW_SEC)) {
+        return { valid: false, reason: "NOT_YET_VALID" };
+      }
+    }
+
+    // iss validation: exact match to https://firebaseappcheck.googleapis.com/<projectNumber>
+    const expectedIssuer = `https://firebaseappcheck.googleapis.com/${projectNumber}`;
+    if (payload.iss !== expectedIssuer) {
+      return { valid: false, reason: "INVALID_ISSUER" };
+    }
+
+    // aud validation: array or string containing projects/<projectNumber> or projects/<projectId>
     const validAudiences = [
       `projects/${projectNumber}`,
       projectId ? `projects/${projectId}` : null
@@ -438,15 +603,23 @@ async function verifyFirebaseAppCheckToken(appCheckToken, projectNumber, project
 
     const audList = Array.isArray(payload.aud) ? payload.aud : (payload.aud ? [payload.aud] : []);
     const hasValidAud = audList.some(a => validAudiences.includes(a));
-    const isSubValid = payload.sub ? validAudiences.includes(payload.sub) : true;
-
-    if (!hasValidAud && !isSubValid) {
-      return false;
+    if (!hasValidAud) {
+      return { valid: false, reason: "INVALID_AUDIENCE" };
     }
 
-    return true;
+    // sub validation: must be present and bound to the exact expected Firebase Android App ID
+    if (!payload.sub || typeof payload.sub !== "string" || payload.sub.trim() === "") {
+      return { valid: false, reason: "MISSING_SUBJECT" };
+    }
+
+    const expectedAppId = getExpectedFirebaseAppId(env);
+    if (payload.sub.trim() !== expectedAppId) {
+      return { valid: false, reason: "WRONG_APP_ID" };
+    }
+
+    return { valid: true };
   } catch (err) {
-    return false;
+    return { valid: false, reason: "MALFORMED_JWT" };
   }
 }
 
@@ -466,17 +639,19 @@ async function validateAppCheck(request, env, options = {}) {
     return true;
   }
 
-  const isValid = await verifyFirebaseAppCheckToken(appCheckToken, projectNumber, projectId);
+  const result = await verifyFirebaseAppCheckToken(appCheckToken, projectNumber, projectId, env);
+  const isValid = result.valid === true;
 
   if (mode === "enforced") {
     if (!isValid) {
-      throw new Error("AppCheckUnauthorized: Invalid or missing App Check token");
+      throw new Error(`AppCheckUnauthorized: ${result.reason || "Invalid or missing App Check token"}`);
     }
     return true;
   }
 
-  if (!isValid && appCheckToken) {
-    console.warn(`[AppCheck Audit] Token present but verification failed for endpoint: ${new URL(request.url).pathname}`);
+  // Safe Audit Mode Telemetry: Record structured rejection reason without logging token or secret contents
+  if (!isValid) {
+    console.warn(`[AppCheck Audit] Attestation failed for endpoint: ${new URL(request.url).pathname} (reason: ${result.reason || "UNKNOWN"})`);
   }
   return true;
 }
@@ -716,6 +891,8 @@ async function recordTrialRegistry(uid, trialEndIso, env) {
         fields: {
           claimedAt: { timestampValue: now },
           trialEnd: { timestampValue: trialEndIso },
+          trialConsumed: { booleanValue: true },
+          consumedAt: { timestampValue: now },
           uid: { stringValue: uid }
         }
       })
@@ -923,7 +1100,12 @@ async function claimSubscriptionCreationLockAtomic(uid, nowMs, env) {
 
     // Reuse recent uncompleted subscription mandate (e.g. within 5 minutes) to prevent duplicate gateway mandates
     if (lockStatus === "COMPLETED" && existingSubId && nowMs < expiresAtMs) {
-      return { claimed: false, canReuse: true, subscriptionId: existingSubId };
+      return {
+        claimed: false,
+        canReuse: true,
+        subscriptionId: existingSubId,
+        couponCode: currentDoc.fields?.couponCode?.stringValue || null
+      };
     }
 
     // An in-flight creation request is actively holding the lock
@@ -978,7 +1160,7 @@ async function claimSubscriptionCreationLockAtomic(uid, nowMs, env) {
   return { claimed: true, canReuse: false, updateTime: acquiredUpdateTime };
 }
 
-async function finalizeSubscriptionCreationLock(uid, subscriptionId, nowMs, expectedUpdateTime, env) {
+async function finalizeSubscriptionCreationLock(uid, subscriptionId, nowMs, expectedUpdateTime, env, couponCode = null) {
   if (!uid || !expectedUpdateTime) {
     console.warn("Cannot finalize subscription creation lock: missing expected updateTime revision.");
     return { success: false, superseded: false, reason: "MISSING_REVISION" };
@@ -995,8 +1177,11 @@ async function finalizeSubscriptionCreationLock(uid, subscriptionId, nowMs, expe
     expiresAtMs: { integerValue: (nowMs + HOLD_TIME_MS).toString() },
     updatedAt: { timestampValue: new Date(nowMs).toISOString() }
   };
-
   const fieldPaths = ["status", "subscriptionId", "expiresAtMs", "updatedAt"];
+  if (couponCode) {
+    fields.couponCode = { stringValue: couponCode };
+    fieldPaths.push("couponCode");
+  }
   const updateMask = fieldPaths.map(p => `updateMask.fieldPaths=${p}`).join("&");
   const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/subscription_creation_locks/${encodeURIComponent(uid)}?${updateMask}&currentDocument.updateTime=${encodeURIComponent(expectedUpdateTime)}`;
 
@@ -1323,7 +1508,44 @@ function parseSnapshotDocToRecord(d) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Backup / restore identifier validation (F-009)
+// Backup IDs are interpolated into Firestore REST paths. fetch()/new URL()
+// normalise "../" segments, so an unvalidated ID can escape users/${uid}/...
+// Server-generated IDs have the shape `${istDate}_${fencingToken}_${requestId}`
+// (e.g. 2026-11-28_1_req_<uuid>) or `legacy` / `legacy_backup_${uid}`; all fit
+// a strict [A-Za-z0-9_-] allow-list. Dots, slashes, backslashes, percent
+// signs, whitespace and control characters are therefore never legitimate.
+// ---------------------------------------------------------------------------
+const BACKUP_ID_MAX_LENGTH = 128;
+const BACKUP_REQUEST_ID_MAX_LENGTH = 96;
+const SAFE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+function isSafeIdSegment(value, maxLength) {
+  if (typeof value !== "string") return false;
+  if (value.length === 0 || value.length > maxLength) return false;
+  if (!SAFE_ID_PATTERN.test(value)) return false;
+  // Firestore reserves IDs of the form __.*__
+  if (/^__.*__$/.test(value)) return false;
+  return true;
+}
+
+function isValidBackupId(backupId) {
+  return isSafeIdSegment(backupId, BACKUP_ID_MAX_LENGTH);
+}
+
+function isValidBackupRequestId(requestId) {
+  return isSafeIdSegment(requestId, BACKUP_REQUEST_ID_MAX_LENGTH);
+}
+
 async function fetchSnapshotRecords(uid, backupId, env) {
+  // Defense in depth: never build a Firestore path from an unsafe identifier,
+  // regardless of whether it came from the client or from stored state.
+  if (backupId !== null && backupId !== undefined && backupId !== "" && !isValidBackupId(backupId)) {
+    const err = new Error("Invalid backup identifier");
+    err.code = "INVALID_BACKUP_ID";
+    throw err;
+  }
   const isLegacy = !backupId || backupId === "legacy" || backupId.startsWith("legacy_");
 
   if (isLegacy) {
@@ -2191,16 +2413,20 @@ async function verifyUserSubscriptionEntitlement(uid, env) {
     trialEndMs = new Date(rawTrial.stringValue).getTime();
   }
 
-  const isPaidActive = status !== "HALTED" && currentPeriodEndMs > 0 && nowMs < currentPeriodEndMs;
+  const isDisputed = subFields.disputeHold?.booleanValue === true;
+  const isPaidActive = !isDisputed && status !== "HALTED" && currentPeriodEndMs > 0 && nowMs < currentPeriodEndMs;
 
-  const isTrialActive = !isPaidActive && status !== "HALTED" && trialEndMs > 0 && nowMs < trialEndMs;
+  const isTrialActive = !isPaidActive && !isDisputed && status !== "HALTED" && trialEndMs > 0 && nowMs < trialEndMs;
 
   if (isPaidActive) {
     return { entitled: true, mode: "ACTIVE" };
   } else if (isTrialActive) {
     return { entitled: true, mode: "TRIAL" };
   } else {
-    return { entitled: false, reason: "Backup requires an active Trial or Premium entitlement." };
+    const reason = isDisputed
+      ? "Account access is temporarily suspended pending payment dispute resolution."
+      : "Backup requires an active Trial or Premium entitlement.";
+    return { entitled: false, reason };
   }
 }
 
@@ -2285,8 +2511,8 @@ async function signLeasePayload(payloadStr, env) {
   return btoa(binary);
 }
 
-// Lookup Firebase UID by subscription ID from the subscription_map collection
-async function lookupSubscriptionUid(subscriptionId, env) {
+// Lookup subscription details by subscription ID from the subscription_map collection
+async function lookupSubscriptionDetails(subscriptionId, env) {
   if (!subscriptionId) return null;
   const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
   const saKey = env.FIREBASE_SERVICE_ACCOUNT_KEY;
@@ -2301,11 +2527,21 @@ async function lookupSubscriptionUid(subscriptionId, env) {
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Subscription owner lookup temporarily unavailable (${res.status}).`);
   const doc = await res.json();
-  return doc.fields?.firebaseUid?.stringValue || null;
+  return {
+    firebaseUid: doc.fields?.firebaseUid?.stringValue || null,
+    planId: doc.fields?.planId?.stringValue || null,
+    couponCode: doc.fields?.couponCode?.stringValue || null
+  };
+}
+
+// Lookup Firebase UID by subscription ID from the subscription_map collection
+async function lookupSubscriptionUid(subscriptionId, env) {
+  const details = await lookupSubscriptionDetails(subscriptionId, env);
+  return details?.firebaseUid || null;
 }
 
 // Record subscription ID -> Firebase UID mapping in Firestore for robust webhook resolution
-async function recordSubscriptionUidMap(subscriptionId, uid, planId, env) {
+async function recordSubscriptionUidMap(subscriptionId, uid, planId, env, couponCode = null, couponRedemptionStatus = null, latestPaymentId = null) {
   if (!subscriptionId || !uid) return { success: false, reason: "MISSING_PARAMS" };
   const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
   const saKey = env.FIREBASE_SERVICE_ACCOUNT_KEY;
@@ -2314,9 +2550,25 @@ async function recordSubscriptionUidMap(subscriptionId, uid, planId, env) {
   const fields = {
     firebaseUid: { stringValue: uid },
     planId: { stringValue: planId || "" },
-    createdAt: { timestampValue: new Date().toISOString() }
+    updatedAt: { timestampValue: new Date().toISOString() }
   };
-  const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/subscription_map/${encodeURIComponent(subscriptionId)}`;
+  const fieldPaths = ["firebaseUid", "planId", "updatedAt"];
+
+  if (couponCode) {
+    fields.couponCode = { stringValue: couponCode };
+    fieldPaths.push("couponCode");
+  }
+  if (couponRedemptionStatus) {
+    fields.couponRedemptionStatus = { stringValue: couponRedemptionStatus };
+    fieldPaths.push("couponRedemptionStatus");
+  }
+  if (latestPaymentId) {
+    fields.latestPaymentId = { stringValue: latestPaymentId };
+    fieldPaths.push("latestPaymentId");
+  }
+
+  const updateMask = fieldPaths.map(p => `updateMask.fieldPaths=${p}`).join("&");
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/subscription_map/${encodeURIComponent(subscriptionId)}?${updateMask}`;
 
   const maxAttempts = 2;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -2353,6 +2605,800 @@ async function recordSubscriptionUidMap(subscriptionId, uid, planId, env) {
   }
 
   return { success: false, reason: "MAX_RETRIES_EXCEEDED" };
+}
+
+// Update coupon redemption status and retry metadata in subscription_map
+async function updateSubscriptionMapRedemptionStatus(subscriptionId, status, env, extraFields = {}) {
+  if (!subscriptionId) return { success: false, reason: "MISSING_SUB_ID" };
+  const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+  const saKey = env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (!saKey) return { success: false, reason: "NO_SA_KEY" };
+
+  const fields = {
+    couponRedemptionStatus: { stringValue: status },
+    updatedAt: { timestampValue: new Date().toISOString() }
+  };
+  const fieldPaths = ["couponRedemptionStatus", "updatedAt"];
+
+  if (extraFields.firebaseUid) {
+    fields.firebaseUid = { stringValue: extraFields.firebaseUid };
+    fieldPaths.push("firebaseUid");
+  }
+  if (extraFields.couponCode) {
+    fields.couponCode = { stringValue: extraFields.couponCode };
+    fieldPaths.push("couponCode");
+  }
+  if (extraFields.latestPaymentId) {
+    fields.latestPaymentId = { stringValue: extraFields.latestPaymentId };
+    fieldPaths.push("latestPaymentId");
+  }
+  if (typeof extraFields.redemptionAttempts === "number") {
+    fields.redemptionAttempts = { integerValue: String(extraFields.redemptionAttempts) };
+    fieldPaths.push("redemptionAttempts");
+  }
+  if (extraFields.couponRedemptionError) {
+    fields.couponRedemptionError = { stringValue: extraFields.couponRedemptionError };
+    fieldPaths.push("couponRedemptionError");
+  }
+
+  const updateMask = fieldPaths.map(p => `updateMask.fieldPaths=${p}`).join("&");
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/subscription_map/${encodeURIComponent(subscriptionId)}?${updateMask}`;
+
+  try {
+    const accessToken = await getGoogleServiceAccountAccessToken(saKey);
+    const res = await fetch(docUrl, {
+      method: "PATCH",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ fields })
+    });
+    return { success: res.ok, status: res.status };
+  } catch (err) {
+    console.warn(`Error updating subscription_map for ${subscriptionId}:`, err?.name || err);
+    return { success: false, error: err?.name || "NetworkError" };
+  }
+}
+
+// Record payment ID -> Firebase UID & subscription ID mapping in Firestore for dispute & refund resolution
+async function recordPaymentUidMap(paymentId, uid, subscriptionId, env) {
+  if (!paymentId || !uid) return { success: false, reason: "MISSING_PARAMS" };
+  const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+  const saKey = env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (!saKey) return { success: false, reason: "NO_SA_KEY" };
+
+  const fields = {
+    firebaseUid: { stringValue: uid },
+    subscriptionId: { stringValue: subscriptionId || "" },
+    paymentId: { stringValue: paymentId },
+    createdAt: { timestampValue: new Date().toISOString() }
+  };
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/payment_events/${encodeURIComponent(paymentId)}`;
+
+  const maxAttempts = 2;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const accessToken = await getGoogleServiceAccountAccessToken(saKey);
+      const res = await fetch(docUrl, {
+        method: "PATCH",
+        headers: {
+          "Authorization": `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ fields })
+      });
+
+      if (res.ok) {
+        return { success: true };
+      }
+
+      if (res.status >= 500 && attempt < maxAttempts) {
+        console.warn(`Transient error (${res.status}) writing payment map, retrying...`);
+        continue;
+      }
+
+      console.warn(`Failed writing payment map: HTTP ${res.status}`);
+      return { success: false, reason: `HTTP_${res.status}` };
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        console.warn("Network error writing payment map, retrying...");
+        continue;
+      }
+      console.warn("Error writing payment map:", err?.name || "Error");
+      return { success: false, reason: "NETWORK_ERROR" };
+    }
+  }
+
+  return { success: false, reason: "MAX_RETRIES_EXCEEDED" };
+}
+
+// Lookup payment details by payment ID from payment_events collection
+async function lookupPaymentDetails(paymentId, env) {
+  if (!paymentId) return null;
+  const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+  const saKey = env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (!saKey) throw new Error("FIREBASE_SERVICE_ACCOUNT_KEY missing for payment owner lookup.");
+
+  const accessToken = await getGoogleServiceAccountAccessToken(saKey);
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/payment_events/${encodeURIComponent(paymentId)}`;
+  const res = await fetch(docUrl, {
+    method: "GET",
+    headers: { "Authorization": `Bearer ${accessToken}` }
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Payment owner lookup temporarily unavailable (${res.status}).`);
+  const doc = await res.json();
+  return {
+    firebaseUid: doc.fields?.firebaseUid?.stringValue || null,
+    subscriptionId: doc.fields?.subscriptionId?.stringValue || null,
+    paymentId: doc.fields?.paymentId?.stringValue || null
+  };
+}
+
+// Generic write/patch document helper for Firestore REST API
+async function setFirestoreDocument(docPath, fields, env) {
+  const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+  const saKey = env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (!saKey) return { success: false, error: "NO_SA_KEY" };
+
+  const accessToken = await getGoogleServiceAccountAccessToken(saKey);
+  const fieldNames = Object.keys(fields);
+  const updateMaskParams = fieldNames.map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join("&");
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${docPath}?${updateMaskParams}`;
+
+  const res = await fetch(docUrl, {
+    method: "PATCH",
+    headers: {
+      "Authorization": `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({ fields })
+  });
+  if (!res.ok) {
+    const errorBody = await res.text();
+    console.warn(`Firestore setFirestoreDocument ${docPath} failed (${res.status}):`, errorBody);
+    return { success: false, status: res.status };
+  }
+  return { success: true, doc: await res.json() };
+}
+
+function getCouponFirestoreHelpers() {
+  return {
+    getFirestoreDocument,
+    listFirestoreDocuments,
+    async commitAtomicBatch(writes, env) {
+      await commitFirestoreBatch(writes, env);
+    },
+    async createFirestoreDocumentIfAbsent(docPath, fields, env) {
+      const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+      const fullDocName = `projects/${projectId}/databases/(default)/documents/${docPath}`;
+      await commitFirestoreBatch([
+        {
+          update: { name: fullDocName, fields },
+          currentDocument: { exists: false }
+        }
+      ], env);
+    },
+    async patchFirestoreDocument(docPath, fields, fieldPaths, env) {
+      const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+      const fullDocName = `projects/${projectId}/databases/(default)/documents/${docPath}`;
+      await commitFirestoreBatch([
+        {
+          update: { name: fullDocName, fields },
+          updateMask: { fieldPaths }
+        }
+      ], env);
+    },
+    async patchFirestoreDocumentWithPrecondition(docPath, fields, fieldPaths, updateTime, env) {
+      const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+      const fullDocName = `projects/${projectId}/databases/(default)/documents/${docPath}`;
+      await commitFirestoreBatch([
+        {
+          update: { name: fullDocName, fields },
+          updateMask: { fieldPaths },
+          currentDocument: { updateTime }
+        }
+      ], env);
+    },
+    async queryFirestoreCollection(collectionId, filters, env) {
+      const docs = await listFirestoreDocuments(collectionId, env, 5000);
+      if (!filters || filters.length === 0) return docs;
+      return docs.filter((doc) => {
+        const f = doc?.fields || {};
+        return filters.every((flt) => {
+          const val = f[flt.field];
+          if (!val) return false;
+          if (flt.value?.stringValue !== undefined) {
+            return val.stringValue === flt.value.stringValue;
+          }
+          return false;
+        });
+      });
+    }
+  };
+}
+
+// Retrieve coupon configuration from centralized immutable COUPONS registry
+// In test environment only, allows env.COUPON_CONFIG_JSON for fixture compatibility.
+async function getCouponConfig(code, env) {
+  const normalizedCode = (code || "").trim().toUpperCase();
+  if (!normalizedCode) return null;
+
+  // 1. In test environment only, check env.COUPON_CONFIG_JSON for test suite compatibility
+  if (env && env.ENVIRONMENT === "test" && env.COUPON_CONFIG_JSON) {
+    try {
+      const parsed = typeof env.COUPON_CONFIG_JSON === "string"
+        ? JSON.parse(env.COUPON_CONFIG_JSON)
+        : env.COUPON_CONFIG_JSON;
+      if (parsed && typeof parsed === "object" && parsed[normalizedCode]) {
+        const item = parsed[normalizedCode];
+        return {
+          code: normalizedCode,
+          active: item.active !== false,
+          discountPaise: Number(item.discountPaise) || 2000,
+          discountCycles: Number(item.discountCycles) || 3,
+          introAmountPaise: Number(item.introAmountPaise || item.introductoryAmountPaise) || 1900,
+          renewalAmountPaise: Number(item.renewalAmountPaise) || 2900,
+          standardAmountPaise: Number(item.standardAmountPaise) || 3900,
+          yearlyIntroAmountPaise: Number(item.yearlyIntroAmountPaise) || 24900,
+          yearlyRenewalAmountPaise: Number(item.yearlyRenewalAmountPaise) || 24900,
+          yearlyStandardAmountPaise: Number(item.yearlyStandardAmountPaise) || 34900,
+          planId: item.planId || env.RAZORPAY_PROMOTIONAL_PLAN_ID || null,
+          expiresAt: item.expiresAt || null,
+          maxRedemptions: Number(item.maxRedemptions) || 0,
+          perUserLimit: 1, // Constrained to 1
+          offerId: item.offerId || env.RAZORPAY_COUPON_OFFER_ID || null,
+          description: item.description || "₹19/month for 3 months, then ₹29/month"
+        };
+      }
+    } catch (e) {
+      console.warn("Failed to parse COUPON_CONFIG_JSON:", e?.message);
+    }
+  }
+
+  // 2. Check Firestore coupons collection (authoritative dynamic registry)
+  try {
+    const fsDoc = await getFirestoreDocument(`coupons/${normalizedCode}`, env);
+    if (fsDoc && fsDoc.exists && fsDoc.fields && Object.keys(fsDoc.fields).length > 0) {
+      const normalized = normalizeCouponDoc(fsDoc, env);
+      if (normalized) return normalized;
+    }
+  } catch (e) {
+    console.warn("Failed to fetch coupon from Firestore:", e?.message);
+  }
+
+  // 3. Authoritative in-memory registry fallback (PROMO19, PROMOYEAR)
+  const entry = COUPONS[normalizedCode];
+  if (entry) {
+    return {
+      code: entry.code,
+      active: entry.active !== false,
+      discountPaise: Number(entry.discountPaise) || 2000,
+      discountCycles: Number(entry.discountCycles) || 3,
+      introAmountPaise: Number(entry.introAmountPaise) || 1900,
+      renewalAmountPaise: Number(entry.renewalAmountPaise) || 2900,
+      standardAmountPaise: Number(entry.standardAmountPaise) || 3900,
+      yearlyIntroAmountPaise: Number(entry.yearlyIntroAmountPaise) || 24900,
+      yearlyRenewalAmountPaise: Number(entry.yearlyRenewalAmountPaise) || 24900,
+      yearlyStandardAmountPaise: Number(entry.yearlyStandardAmountPaise) || 34900,
+      planId: entry.planId || env?.RAZORPAY_PROMOTIONAL_PLAN_ID || null,
+      expiresAt: entry.expiresAt || null,
+      maxRedemptions: Number(entry.maxRedemptions) || 0,
+      perUserLimit: 1, // Constrained to 1
+      offerId: entry.offerId || env?.RAZORPAY_COUPON_OFFER_ID || null,
+      description: entry.description || "₹19/month for 3 months, then ₹29/month"
+    };
+  }
+
+  return null;
+}
+
+// Validate coupon eligibility for a user
+async function validateCouponForUser(code, uid, env) {
+  const normalizedCode = (code || "").trim().toUpperCase();
+  if (!normalizedCode) {
+    return { valid: false, error: "Coupon code cannot be empty.", code: "EMPTY_COUPON" };
+  }
+
+  if (!/^[A-Z0-9_-]{3,30}$/.test(normalizedCode)) {
+    return { valid: false, error: "Invalid coupon code format.", code: "INVALID_FORMAT" };
+  }
+
+  const coupon = await getCouponConfig(normalizedCode, env);
+  if (!coupon || !coupon.active) {
+    return { valid: false, error: "Invalid coupon code.", code: "INVALID_COUPON" };
+  }
+
+  // Expiry check
+  if (coupon.expiresAt) {
+    const expiryMs = new Date(coupon.expiresAt).getTime();
+    if (Number.isFinite(expiryMs) && Date.now() > expiryMs) {
+      return { valid: false, error: "This coupon code has expired.", code: "COUPON_EXPIRED" };
+    }
+  }
+
+  // Per-user redemption check: /users/{uid}/coupon_redemptions/{normalizedCode}
+  if (uid) {
+    try {
+      const redemptionDoc = await getFirestoreDocument(`users/${uid}/coupon_redemptions/${normalizedCode}`, env);
+      if (redemptionDoc && redemptionDoc.exists && redemptionDoc.fields && Object.keys(redemptionDoc.fields).length > 0) {
+        return { valid: false, error: "You have already redeemed this promotional coupon.", code: "COUPON_ALREADY_REDEEMED" };
+      }
+    } catch (e) {
+      console.warn("Failed to check user coupon redemption history:", e?.message);
+    }
+  }
+
+  // Global usage limit check: coupons/{normalizedCode}.successfulClaims & /coupon_usage/{normalizedCode}
+  const maxAllowed = coupon.maxClaims > 0 ? coupon.maxClaims : (coupon.maxRedemptions || 0);
+  if (maxAllowed > 0) {
+    if ((coupon.successfulClaims || 0) >= maxAllowed) {
+      return { valid: false, error: "This promotional offer has reached its maximum usage limit.", code: "COUPON_LIMIT_REACHED" };
+    }
+    try {
+      const usageDoc = await getFirestoreDocument(`coupon_usage/${normalizedCode}`, env);
+      if (usageDoc && usageDoc.exists && usageDoc.fields?.totalRedemptions?.integerValue) {
+        const count = parseInt(usageDoc.fields.totalRedemptions.integerValue, 10);
+        if (count >= maxAllowed) {
+          return { valid: false, error: "This promotional offer has reached its maximum usage limit.", code: "COUPON_LIMIT_REACHED" };
+        }
+      }
+    } catch (e) {
+      console.warn("Failed to check global coupon usage limit:", e?.message);
+    }
+  }
+
+  return { valid: true, coupon };
+}
+
+// Helper to determine whether an incoming redemption belongs to the same subscription agreement or payment
+function isSameCouponRedemption(existingSubId, existingPayId, incomingSubId, incomingPayId) {
+  const normExistSub = (existingSubId || "").trim();
+  const normExistPay = (existingPayId || "").trim();
+  const normInSub = (incomingSubId || "").trim();
+  const normInPay = (incomingPayId || "").trim();
+
+  // Primary authority: If both subscription IDs are non-empty, subscription identity determines match.
+  // Recurring renewals (e.g. month 2 with a new payment ID) belong to the same subscription agreement.
+  if (normExistSub && normInSub) {
+    return normExistSub === normInSub;
+  }
+
+  // Fallback: If subscription identity cannot be established (one or both missing),
+  // match ONLY if both have valid, matching, non-empty payment IDs.
+  if (normExistPay && normInPay) {
+    return normExistPay === normInPay;
+  }
+
+  // Conservative default: Never treat empty or missing values as wildcards
+  return false;
+}
+
+// Record coupon redemption in Firestore atomically and idempotently
+async function recordCouponRedemption(uid, couponCode, subscriptionId, paymentId, env) {
+  if (!uid || !couponCode) return { success: false, reason: "MISSING_PARAMS" };
+  const normalizedCode = couponCode.trim().toUpperCase();
+  const coupon = await getCouponConfig(normalizedCode, env);
+  if (!coupon) return { success: false, reason: "UNKNOWN_COUPON" };
+
+  const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+  const userRedemptionPath = `users/${uid}/coupon_redemptions/${normalizedCode}`;
+  const userRedemptionFullDoc = `projects/${projectId}/databases/(default)/documents/${userRedemptionPath}`;
+  const usageDocPath = `coupon_usage/${normalizedCode}`;
+  const usageFullDoc = `projects/${projectId}/databases/(default)/documents/${usageDocPath}`;
+
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      // 1. Idempotency Check: Fetch the user's redemption record
+      const existingRedemption = await getFirestoreDocument(userRedemptionPath, env);
+      if (existingRedemption && existingRedemption.exists && existingRedemption.fields && Object.keys(existingRedemption.fields).length > 0) {
+        const existingCoupon = existingRedemption.fields.couponCode?.stringValue;
+        const existingSubId = existingRedemption.fields.subscriptionId?.stringValue;
+        const existingPayId = existingRedemption.fields.paymentId?.stringValue;
+
+        if (existingCoupon && existingCoupon.toUpperCase() === normalizedCode) {
+          const isSameRedemption = isSameCouponRedemption(existingSubId, existingPayId, subscriptionId, paymentId);
+          if (isSameRedemption) {
+            return { success: true, alreadyRedeemed: true };
+          } else {
+            // A different subscription/payment from this user is attempting to reuse this coupon!
+            return {
+              success: false,
+              reason: "PER_USER_LIMIT_EXCEEDED",
+              alreadyRedeemed: true,
+              existingSubscriptionId: (existingSubId || "").trim() || null
+            };
+          }
+        }
+      }
+
+      // 2. Read current global usage to get total count and updateTime precondition
+      const currentUsageDoc = await getFirestoreDocument(usageDocPath, env);
+      const prevCount = (currentUsageDoc && currentUsageDoc.exists && currentUsageDoc.fields?.totalRedemptions?.integerValue)
+        ? parseInt(currentUsageDoc.fields.totalRedemptions.integerValue, 10)
+        : 0;
+
+      // 3. Enforce global maxRedemptions limit
+      if (coupon.maxRedemptions > 0 && prevCount >= coupon.maxRedemptions) {
+        return { success: false, reason: "MAX_REDEMPTIONS_REACHED" };
+      }
+
+      const nowIso = new Date().toISOString();
+      const redemptionFields = {
+        couponCode: { stringValue: normalizedCode },
+        subscriptionId: { stringValue: subscriptionId || "" },
+        paymentId: { stringValue: paymentId || "" },
+        redeemedAt: { timestampValue: nowIso },
+        discountCycles: { integerValue: String(coupon.discountCycles || 3) },
+        discountPaise: { integerValue: String(coupon.discountPaise || 2000) }
+      };
+
+      const usageFields = {
+        couponCode: { stringValue: normalizedCode },
+        totalRedemptions: { integerValue: String(prevCount + 1) },
+        lastRedeemedAt: { timestampValue: nowIso }
+      };
+
+      // 4. Construct Atomic Batch Writes
+      // Write 1: User redemption doc with precondition exists = false
+      // Write 2: Global usage doc with updateTime precondition (or exists = false for initial creation)
+      const writes = [
+        {
+          update: {
+            name: userRedemptionFullDoc,
+            fields: redemptionFields
+          },
+          currentDocument: { exists: false }
+        },
+        {
+          update: {
+            name: usageFullDoc,
+            fields: usageFields
+          },
+          currentDocument: currentUsageDoc && currentUsageDoc.exists && currentUsageDoc.updateTime
+            ? { updateTime: currentUsageDoc.updateTime }
+            : { exists: false }
+        }
+      ];
+
+      // 5. Commit batch atomically
+      await commitFirestoreBatch(writes, env);
+      return { success: true, redeemed: true };
+
+    } catch (err) {
+      const isPreconditionFailed = err?.status === 412 || err?.status === 409 ||
+        (err?.message && (err.message.includes("412") || err.message.includes("409") || err.message.includes("FAILED_PRECONDITION")));
+
+      if (isPreconditionFailed) {
+        // Concurrency conflict occurred!
+        // Quick re-check: did this user already succeed in a competing concurrent request?
+        const checkUser = await getFirestoreDocument(userRedemptionPath, env).catch(() => null);
+        if (checkUser && checkUser.exists && checkUser.fields && Object.keys(checkUser.fields).length > 0) {
+          const existingCoupon = checkUser.fields.couponCode?.stringValue;
+          const existingSubId = checkUser.fields.subscriptionId?.stringValue;
+          const existingPayId = checkUser.fields.paymentId?.stringValue;
+          if (existingCoupon && existingCoupon.toUpperCase() === normalizedCode) {
+            const isSameRedemption = isSameCouponRedemption(existingSubId, existingPayId, subscriptionId, paymentId);
+            if (isSameRedemption) {
+              return { success: true, alreadyRedeemed: true };
+            } else {
+              return {
+                success: false,
+                reason: "PER_USER_LIMIT_EXCEEDED",
+                alreadyRedeemed: true,
+                existingSubscriptionId: (existingSubId || "").trim() || null
+              };
+            }
+          }
+        }
+
+        // Legitimate concurrency conflict on global counter (or another user won the slot).
+        if (attempt < maxAttempts) {
+          // Bounded retry with randomized jitter (25ms - 75ms)
+          const jitter = Math.floor(Math.random() * 50) + 25;
+          await new Promise(resolve => setTimeout(resolve, jitter));
+          continue;
+        }
+        return { success: false, reason: "CONCURRENCY_CONFLICT" };
+      }
+
+      console.warn(`Attempt ${attempt} error in recordCouponRedemption:`, err?.message || err);
+      if (attempt === maxAttempts) {
+        return { success: false, error: err?.message || "REDEMPTION_COMMIT_FAILED" };
+      }
+    }
+  }
+
+  return { success: false, reason: "MAX_RETRIES_EXCEEDED" };
+}
+
+// Process coupon redemption outcome and update subscription and mapping state
+async function processCouponRedemptionOutcome(uid, couponCode, subscriptionId, paymentId, env, isWebhook = false) {
+  if (!uid || !couponCode) return { success: false, reason: "MISSING_PARAMS" };
+
+  const redemptionRes = await recordCouponRedemption(uid, couponCode, subscriptionId, paymentId, env);
+
+  if (redemptionRes.success) {
+    // 1. Success (new redemption or matching idempotent retry)
+    await updateFirestoreSubscription(uid, {
+      couponRedemptionStatus: { stringValue: "CONFIRMED" },
+      couponRedeemedAt: { timestampValue: new Date().toISOString() },
+      couponRedemptionError: { stringValue: "" }
+    }, env).catch(err => console.warn("Non-fatal: failed updating subscription status to CONFIRMED:", err?.name || err));
+
+    if (subscriptionId) {
+      await updateSubscriptionMapRedemptionStatus(subscriptionId, "CONFIRMED", env).catch(() => {});
+    }
+
+    return {
+      success: true,
+      status: "CONFIRMED",
+      alreadyRedeemed: !!redemptionRes.alreadyRedeemed
+    };
+  }
+
+  // 2. Permanent business rejection
+  if (
+    redemptionRes.reason === "PER_USER_LIMIT_EXCEEDED" ||
+    redemptionRes.reason === "UNKNOWN_COUPON" ||
+    redemptionRes.reason === "MAX_REDEMPTIONS_REACHED"
+  ) {
+    const rejectStatus = `REJECTED_${redemptionRes.reason}`;
+    await updateFirestoreSubscription(uid, {
+      couponRedemptionStatus: { stringValue: rejectStatus },
+      couponRedemptionError: { stringValue: redemptionRes.reason }
+    }, env).catch(err => console.warn("Non-fatal: failed updating subscription status to REJECTED:", err?.name || err));
+
+    if (subscriptionId) {
+      await updateSubscriptionMapRedemptionStatus(subscriptionId, rejectStatus, env, {
+        couponRedemptionError: redemptionRes.reason
+      }).catch(() => {});
+    }
+
+    return {
+      success: false,
+      status: rejectStatus,
+      permanent: true,
+      reason: redemptionRes.reason
+    };
+  }
+
+  // 3. Transient failure (concurrency conflict, Firestore commit failure, retries exhausted)
+  const transientReason = redemptionRes.error || redemptionRes.reason || "TransientCommitFailure";
+  let isAlreadyConfirmed = false;
+
+  try {
+    const currentSub = await getFirestoreSubscription(uid, env);
+    if (currentSub && currentSub.exists) {
+      if (currentSub.couponRedemptionStatus?.stringValue === "CONFIRMED") {
+        isAlreadyConfirmed = true;
+      } else {
+        // Concurrency-safe OCC update using expectedUpdateTime:
+        // If a competing thread commits CONFIRMED before our write lands,
+        // Firestore will reject this write with HTTP 412 / PreconditionFailed.
+        try {
+          await updateFirestoreSubscription(uid, {
+            couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+            couponRedemptionError: { stringValue: transientReason },
+            couponLastAttemptAt: { timestampValue: new Date().toISOString() }
+          }, env, currentSub.updateTime || null);
+        } catch (occErr) {
+          const is412 = occErr?.status === 412 || occErr?.status === 409 ||
+            (occErr?.message && (occErr.message.includes("412") || occErr.message.includes("409") || occErr.message.includes("Precondition")));
+          if (is412) {
+            // Document changed concurrently! Re-check if it was confirmed by a competing request
+            const checkSub = await getFirestoreSubscription(uid, env).catch(() => null);
+            if (checkSub?.couponRedemptionStatus?.stringValue === "CONFIRMED") {
+              isAlreadyConfirmed = true;
+            } else {
+              // Not confirmed, retry unconditional patch
+              await updateFirestoreSubscription(uid, {
+                couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+                couponRedemptionError: { stringValue: transientReason },
+                couponLastAttemptAt: { timestampValue: new Date().toISOString() }
+              }, env).catch(() => {});
+            }
+          } else {
+            throw occErr;
+          }
+        }
+      }
+    } else {
+      await updateFirestoreSubscription(uid, {
+        couponRedemptionStatus: { stringValue: "PENDING_RETRY" },
+        couponRedemptionError: { stringValue: transientReason },
+        couponLastAttemptAt: { timestampValue: new Date().toISOString() }
+      }, env).catch(() => {});
+    }
+  } catch (checkErr) {
+    console.warn("Non-fatal: error checking/updating subscription status on transient failure:", checkErr?.name || checkErr);
+  }
+
+  // If a competing request already confirmed the redemption, preserve CONFIRMED and sync subscription_map
+  if (isAlreadyConfirmed) {
+    if (subscriptionId) {
+      await updateSubscriptionMapRedemptionStatus(subscriptionId, "CONFIRMED", env).catch(() => {});
+    }
+    return {
+      success: true,
+      status: "CONFIRMED",
+      alreadyRedeemed: true,
+      preservedConfirmed: true
+    };
+  }
+
+  if (subscriptionId) {
+    await updateSubscriptionMapRedemptionStatus(subscriptionId, "PENDING_RETRY", env, {
+      couponCode: couponCode,
+      latestPaymentId: paymentId,
+      firebaseUid: uid,
+      couponRedemptionError: transientReason
+    }).catch(() => {});
+  }
+
+  if (isWebhook) {
+    const transientErr = new Error(`Coupon redemption transient failure: ${transientReason}`);
+    transientErr.name = "CouponRedemptionTransientError";
+    transientErr.reason = transientReason;
+    throw transientErr;
+  }
+
+  return {
+    success: false,
+    status: "PENDING_RETRY",
+    transient: true,
+    reason: transientReason
+  };
+}
+
+// Durable scheduled reconciliation of PENDING_RETRY coupon redemptions
+async function reconcilePendingCouponRedemptions(env, limit = 25) {
+  const projectId = env.FIREBASE_PROJECT_ID || "refocus-504119";
+  const saKey = env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (!saKey) return { success: false, reason: "NO_SA_KEY" };
+
+  try {
+    const accessToken = await getGoogleServiceAccountAccessToken(saKey);
+    const queryUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:runQuery`;
+
+    const structuredQuery = {
+      from: [{ collectionId: "subscription_map" }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "couponRedemptionStatus" },
+          op: "EQUAL",
+          value: { stringValue: "PENDING_RETRY" }
+        }
+      },
+      limit: limit
+    };
+
+    const res = await fetch(queryUrl, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ structuredQuery })
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      console.warn(`Firestore runQuery for pending coupon redemptions failed (${res.status}): ${errText}`);
+      return { success: false, error: `HTTP_${res.status}` };
+    }
+
+    const queryResults = await res.json().catch(() => []);
+    let processedCount = 0;
+    let reconciledCount = 0;
+    let manualInterventionCount = 0;
+
+    for (const item of queryResults) {
+      if (!item.document || !item.document.name || !item.document.fields) continue;
+      const parts = item.document.name.split("/");
+      const subscriptionId = parts[parts.length - 1];
+      const fields = item.document.fields;
+
+      const uid = fields.firebaseUid?.stringValue;
+      const couponCode = fields.couponCode?.stringValue;
+      const paymentId = fields.latestPaymentId?.stringValue || "";
+      const currentAttempts = Number(fields.redemptionAttempts?.integerValue || 0);
+
+      if (!uid || !couponCode || !subscriptionId) {
+        continue;
+      }
+
+      processedCount++;
+
+      try {
+        // 1. Verify eligibility on canonical subscription document
+        const canonicalSub = await getFirestoreSubscription(uid, env).catch(() => null);
+        if (!canonicalSub || !canonicalSub.exists) {
+          console.warn(`Pending coupon redemption skipped: canonical subscription not found for ${uid}`);
+          continue;
+        }
+
+        const canonicalStatus = canonicalSub.couponRedemptionStatus?.stringValue;
+        if (canonicalStatus === "CONFIRMED") {
+          // Already confirmed on canonical record, sync subscription_map
+          await updateSubscriptionMapRedemptionStatus(subscriptionId, "CONFIRMED", env).catch(() => {});
+          reconciledCount++;
+          continue;
+        }
+
+        // 2. Bounded retries: if attempts >= 5, transition to terminal diagnostic state
+        if (currentAttempts >= 5) {
+          const terminalStatus = "FAILED_MANUAL_INTERVENTION";
+          await updateFirestoreSubscription(uid, {
+            couponRedemptionStatus: { stringValue: terminalStatus },
+            couponRedemptionError: { stringValue: "Bounded retries exhausted (5 attempts). Manual intervention required." },
+            couponLastAttemptAt: { timestampValue: new Date().toISOString() }
+          }, env).catch(() => {});
+          await updateSubscriptionMapRedemptionStatus(subscriptionId, terminalStatus, env, {
+            redemptionAttempts: currentAttempts + 1,
+            couponRedemptionError: "Bounded retries exhausted (5 attempts). Manual intervention required."
+          }).catch(() => {});
+
+          console.error(`[AUDIT ALERT] Paid coupon redemption requires manual intervention for uid: ${uid}, subId: ${subscriptionId}, coupon: ${couponCode}`);
+          manualInterventionCount++;
+          continue;
+        }
+
+        // 3. Attempt idempotent redemption
+        const redRes = await recordCouponRedemption(uid, couponCode, subscriptionId, paymentId, env);
+
+        if (redRes.success) {
+          // Confirmed!
+          await updateFirestoreSubscription(uid, {
+            couponRedemptionStatus: { stringValue: "CONFIRMED" },
+            couponRedeemedAt: { timestampValue: new Date().toISOString() },
+            couponRedemptionError: { stringValue: "" }
+          }, env).catch(() => {});
+          await updateSubscriptionMapRedemptionStatus(subscriptionId, "CONFIRMED", env, {
+            redemptionAttempts: currentAttempts + 1
+          }).catch(() => {});
+          reconciledCount++;
+        } else if (redRes.reason === "PER_USER_LIMIT_EXCEEDED" || redRes.reason === "UNKNOWN_COUPON" || redRes.reason === "MAX_REDEMPTIONS_REACHED") {
+          // Permanent rejection
+          const rejStatus = `REJECTED_${redRes.reason}`;
+          await updateFirestoreSubscription(uid, {
+            couponRedemptionStatus: { stringValue: rejStatus },
+            couponRedemptionError: { stringValue: redRes.reason }
+          }, env).catch(() => {});
+          await updateSubscriptionMapRedemptionStatus(subscriptionId, rejStatus, env, {
+            redemptionAttempts: currentAttempts + 1
+          }).catch(() => {});
+        } else {
+          // Transient failure: increment attempt count
+          const nextAttempts = currentAttempts + 1;
+          await updateFirestoreSubscription(uid, {
+            couponRedemptionAttempts: { integerValue: String(nextAttempts) },
+            couponLastAttemptAt: { timestampValue: new Date().toISOString() },
+            couponRedemptionError: { stringValue: redRes.error || redRes.reason || "TransientScheduledFailure" }
+          }, env).catch(() => {});
+          await updateSubscriptionMapRedemptionStatus(subscriptionId, "PENDING_RETRY", env, {
+            redemptionAttempts: nextAttempts,
+            couponRedemptionError: redRes.error || redRes.reason || "TransientScheduledFailure"
+          }).catch(() => {});
+        }
+      } catch (itemErr) {
+        console.error(`Error reconciling pending coupon for ${uid} / ${subscriptionId}:`, itemErr?.name || itemErr);
+        // Do not abort loop; proceed to next record
+      }
+    }
+
+    return {
+      success: true,
+      processedCount,
+      reconciledCount,
+      manualInterventionCount
+    };
+  } catch (err) {
+    console.error("Error in reconcilePendingCouponRedemptions:", err?.name || "Error");
+    return { success: false, error: err?.message || "ScheduledSweepFailed" };
+  }
 }
 
 // Validate Razorpay credentials against environment and key mode requirements
@@ -2398,8 +3444,13 @@ function validateRazorpayCredentials(env) {
 }
 
 // Validate Razorpay plan ID against environment and isolation requirements
-function validateRazorpayPlanId(env) {
-  const planId = env.RAZORPAY_PLAN_ID?.trim();
+function validateRazorpayPlanId(env, isPromotional = false, isYearly = false) {
+  let planId;
+  if (isYearly) {
+    planId = (isPromotional ? (env.RAZORPAY_PROMOTIONAL_YEARLY_PLAN_ID || env.RAZORPAY_YEARLY_PLAN_ID || "plan_yearly_promo_249") : (env.RAZORPAY_STANDARD_YEARLY_PLAN_ID || env.RAZORPAY_YEARLY_PLAN_ID || "plan_yearly_std_349"))?.trim();
+  } else {
+    planId = (isPromotional ? (env.RAZORPAY_PROMOTIONAL_PLAN_ID || env.RAZORPAY_PLAN_ID) : (env.RAZORPAY_STANDARD_PLAN_ID || env.RAZORPAY_PLAN_ID))?.trim();
+  }
   const environment = env.ENVIRONMENT;
 
   if (!planId) {
@@ -2411,19 +3462,19 @@ function validateRazorpayPlanId(env) {
   }
 
   if (environment === "staging") {
-    if (planId === "plan_TdtgehXIhzQ8U9") {
+    if (planId === "plan_TdtgehXIhzQ8U9" || planId === "plan_standard_39" || planId === "plan_promotional_29" || planId === "plan_yearly_std_349" || planId === "plan_yearly_promo_249") {
       return {
         valid: false,
-        error: "CRITICAL ISOLATION FAULT: Staging environment cannot use production Razorpay plan ID ('plan_TdtgehXIhzQ8U9')."
+        error: "CRITICAL ISOLATION FAULT: Staging environment cannot use production Razorpay plan ID."
       };
     }
   }
 
   if (environment === "production") {
-    if (planId !== "plan_TdtgehXIhzQ8U9") {
+    if (!planId.startsWith("plan_")) {
       return {
         valid: false,
-        error: "Production environment requires authoritative production Razorpay plan ID ('plan_TdtgehXIhzQ8U9')."
+        error: "Production environment requires a valid Razorpay plan ID starting with 'plan_'."
       };
     }
   }
@@ -3899,50 +4950,135 @@ function extractAuthoritativeEventTimeMs(entity, eventPayload = null) {
     return ms;
   }
 
-  // Precedence 1: Explicit entity passed to function
-  if (entity) {
-    const t1 = parseCandidate(entity.updated_at);
-    if (t1 !== null) return t1;
-    const t2 = parseCandidate(entity.created_at);
-    if (t2 !== null) return t2;
-    const t3 = parseCandidate(entity.current_start);
-    if (t3 !== null) return t3;
+  // F-002/F-003: The event time is WHEN THE WEBHOOK EVENT HAPPENED, which
+  // Razorpay reports as the envelope's top-level `created_at`.
+  //
+  // Entity timestamps are deliberately NOT used: subscription `created_at` /
+  // `current_start` and dispute/refund `created_at` describe when the entity
+  // was created or the cycle started, which for a halt, cancellation, refund,
+  // dispute or renewal is far older than the event itself. Razorpay entities
+  // carry no `updated_at`. Using them made every revocation look "stale".
+  //
+  // The `entity` argument is kept for call-site compatibility but ignored.
+  void entity;
+  if (!eventPayload) {
+    // No webhook envelope: callers performing authoritative server fetches
+    // handle ordering themselves (see isServerAuthoritativeReconcile).
+    return null;
   }
 
-  // Precedence 2: Inspect entity structures inside eventPayload
-  if (eventPayload) {
-    const subEntity = eventPayload.payload?.subscription?.entity;
-    if (subEntity) {
-      const tsSubUpdated = parseCandidate(subEntity.updated_at);
-      if (tsSubUpdated !== null) return tsSubUpdated;
-      const tsSubCreated = parseCandidate(subEntity.created_at);
-      if (tsSubCreated !== null) return tsSubCreated;
-      const tsSubStart = parseCandidate(subEntity.current_start);
-      if (tsSubStart !== null) return tsSubStart;
-    }
+  // Precedence 1: webhook envelope time
+  const tsEventCreated = parseCandidate(eventPayload.created_at);
+  if (tsEventCreated !== null) return tsEventCreated;
+  const tsEventCreatedAt = parseCandidate(eventPayload.event_created_at);
+  if (tsEventCreatedAt !== null) return tsEventCreatedAt;
 
-    const payEntity = eventPayload.payload?.payment?.entity;
-    if (payEntity) {
-      const tsPayUpdated = parseCandidate(payEntity.updated_at);
-      if (tsPayUpdated !== null) return tsPayUpdated;
-      const tsPayCreated = parseCandidate(payEntity.created_at);
-      if (tsPayCreated !== null) return tsPayCreated;
-    }
-
-    const refEntity = eventPayload.payload?.refund?.entity;
-    if (refEntity) {
-      const tsRefCreated = parseCandidate(refEntity.created_at);
-      if (tsRefCreated !== null) return tsRefCreated;
-    }
-
-    // Precedence 3: Top-level event timestamps
-    const tsEventCreated = parseCandidate(eventPayload.created_at);
-    if (tsEventCreated !== null) return tsEventCreated;
-    const tsEventCreatedAt = parseCandidate(eventPayload.event_created_at);
-    if (tsEventCreatedAt !== null) return tsEventCreatedAt;
-  }
+  // Precedence 2 (fallback only when the envelope time is absent): the time
+  // the payment/refund that triggered this event was made. These are the
+  // event-defining actions for charged/refund events, never older entities.
+  const tsPayCreated = parseCandidate(eventPayload.payload?.payment?.entity?.created_at);
+  if (tsPayCreated !== null) return tsPayCreated;
+  const tsRefCreated = parseCandidate(eventPayload.payload?.refund?.entity?.created_at);
+  if (tsRefCreated !== null) return tsRefCreated;
 
   return null;
+}
+
+/**
+ * True when a reconcile call is driven by a fresh, authenticated read of the
+ * subscription from the Razorpay API (verify / ensure / restore / cancel)
+ * rather than by a webhook. Webhook handlers always pass the signed event
+ * envelope; server-initiated reconciles pass none.
+ *
+ * F-006: such calls carry no webhook event time; previously they were
+ * ordered with a null time and failed closed, so nothing was written while
+ * the API still returned success. They now use the fetch time
+ * (getServerFetchEventTimeMs).
+ */
+function isServerAuthoritativeReconcile(eventPayload) {
+  return eventPayload === null || eventPayload === undefined;
+}
+
+/**
+ * Structured, PII-free anomaly log for ignored/stale/mismatched billing
+ * events so they can be alerted on (Workers Logs / Logpush filter on
+ * `type == "billing_anomaly"`).
+ */
+/**
+ * A lifecycle event (pending/halted/cancelled/completed) for a subscription
+ * other than the one currently backing the user's entitlement must not
+ * change that entitlement (e.g. a late halt for an old, replaced sub).
+ */
+function isForeignSubscriptionEvent(existingFields, subId) {
+  const currentSubId = existingFields?.subscriptionId?.stringValue || "";
+  return Boolean(subId && currentSubId && currentSubId !== subId);
+}
+
+function applyEventOrderingFields(fields, serverAuthoritative, incomingEventTimeMs, now) {
+  if (incomingEventTimeMs) {
+    fields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
+  }
+  if (serverAuthoritative) {
+    fields.lastServerReconcileAt = { timestampValue: now.toISOString() };
+  }
+}
+
+/**
+ * F-006: event time for a server-authoritative reconcile is the moment the
+ * Worker read the subscription from Razorpay. The fetched state already
+ * reflects every Razorpay event created before that moment, so:
+ *  - webhooks created earlier but delivered later are correctly treated as
+ *    stale (no resurrection of a halted/cancelled sub by a retried old event);
+ *  - webhooks created later are still applied;
+ *  - the call always has a verifiable time, so it no longer fails closed.
+ */
+function getServerFetchEventTimeMs() {
+  return Date.now();
+}
+
+/**
+ * Razorpay subscription entities report `paid_count`: the number of billing
+ * cycles successfully charged (including the charge that triggered a
+ * subscription.charged / subscription.activated webhook).
+ */
+function getAuthoritativePaidCount(subscriptionLike) {
+  const raw = subscriptionLike?.paid_count;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return raw;
+  return null;
+}
+
+const PROMO_DISCOUNTED_PAID_CYCLES = 3;
+
+/**
+ * F-004: Expected amount for a promotional MONTHLY cycle.
+ * Cycles 1-3 are discounted, cycle 4 onwards is the promo base price.
+ * Uses Razorpay `paid_count` when available (authoritative). Falls back to
+ * the locally tracked count of paid cycles, treating a payment already
+ * recorded as `latestPaymentId` as part of that count.
+ */
+function resolvePromoMonthlyExpectedAmount({ paidCount, storedRenewalCount, paymentId, storedLatestPaymentId }) {
+  let cycleNumber;
+  let source;
+  if (paidCount !== null && paidCount >= 1) {
+    cycleNumber = paidCount;
+    source = "paid_count";
+  } else {
+    const alreadyCounted = Boolean(paymentId && storedLatestPaymentId && paymentId === storedLatestPaymentId && storedRenewalCount > 0);
+    cycleNumber = alreadyCounted ? storedRenewalCount : storedRenewalCount + 1;
+    source = "renewal_count";
+  }
+  const expected = cycleNumber <= PROMO_DISCOUNTED_PAID_CYCLES
+    ? PROMOTIONAL_DISCOUNTED_PLAN_AMOUNT_PAISE
+    : PROMOTIONAL_BASE_PLAN_AMOUNT_PAISE;
+  return { expected, cycleNumber, source };
+}
+
+function logBillingAnomaly(kind, details = {}) {
+  try {
+    console.warn(JSON.stringify({ type: "billing_anomaly", kind, ...details }));
+  } catch {
+    console.warn(`billing_anomaly ${kind}`);
+  }
 }
 
 /**
@@ -3950,34 +5086,33 @@ function extractAuthoritativeEventTimeMs(entity, eventPayload = null) {
  * Fails closed if incomingEventTimeMs is missing/unverifiable and existing state exists.
  * Enforces strict monotonic ordering: incoming event must be strictly newer than stored timestamps.
  */
-function isEventStale(existingFields, incomingEventTimeMs) {
+function isEventStale(existingFields, incomingEventTimeMs, options = {}) {
   if (!existingFields) return false;
 
-  // Fail closed: If incoming timestamp is missing/unverifiable on an existing subscription, treat as stale
+  // Fail closed: a WEBHOOK with no verifiable event time cannot be ordered.
+  // (Server-authoritative reconciles never reach this function - F-006.)
   if (!incomingEventTimeMs) {
     return true;
   }
 
-  // 1. Primary Check: Monotonic event ordering against explicitly recorded event timestamp
+  // F-002/F-003: order ONLY against the last applied webhook event time.
+  // `updatedAt` / Firestore `updateTime` are server write times (including
+  // writes by ensure-subscription, verify, restore) and are not comparable
+  // with Razorpay event times; comparing against them discarded genuine
+  // refunds, halts, cancellations, disputes and cycle-boundary renewals.
   const storedEventTimeStr = existingFields.lastEventTimestamp?.timestampValue;
-  if (storedEventTimeStr) {
-    const storedEventTimeMs = new Date(storedEventTimeStr).getTime();
-    // Strict monotonic ordering: incoming event must be strictly newer (> storedEventTimeMs)
-    if (incomingEventTimeMs <= storedEventTimeMs) {
-      return true;
-    }
-  }
+  if (!storedEventTimeStr) return false;
+  const storedEventTimeMs = new Date(storedEventTimeStr).getTime();
+  if (!Number.isFinite(storedEventTimeMs)) return false;
 
-  // 2. Secondary Guard: Strict ordering against updatedAt timestamp (no negative tolerance offset)
-  const storedUpdatedAtStr = existingFields.updatedAt?.timestampValue || existingFields.updateTime;
-  if (storedUpdatedAtStr) {
-    const storedUpdatedAtMs = new Date(storedUpdatedAtStr).getTime();
-    if (incomingEventTimeMs < storedUpdatedAtMs) {
-      return true;
-    }
+  // Activation/charge events need a strictly newer time (an equal time is a
+  // duplicate/replay). Revocation events (`allowEqual`) are idempotent and
+  // move the account toward less access, so an event in the same second as
+  // the last applied one is still applied rather than silently dropped.
+  if (options.allowEqual) {
+    return incomingEventTimeMs < storedEventTimeMs;
   }
-
-  return false;
+  return incomingEventTimeMs <= storedEventTimeMs;
 }
 
 async function readBoundedRequestBody(request, maxBytes) {
@@ -4019,7 +5154,10 @@ async function reconcileSubscriptionActivation(uid, subscriptionData, env, event
   const subId = subscriptionData.id || subscriptionData.subscriptionId;
   const planId = subscriptionData.plan_id || subscriptionData.planId;
   const latestPaymentId = subscriptionData.latestPaymentId || subscriptionData.payment_id || "";
-  const incomingEventTimeMs = extractAuthoritativeEventTimeMs(subscriptionData, eventPayload);
+  const serverAuthoritative = isServerAuthoritativeReconcile(eventPayload);
+  const incomingEventTimeMs = serverAuthoritative
+    ? getServerFetchEventTimeMs()
+    : extractAuthoritativeEventTimeMs(subscriptionData, eventPayload);
 
   // Guard 0: Erased / Deleted Account Guard
   const accountDoc = await getFirestoreAccountStatus(uid, env);
@@ -4069,9 +5207,11 @@ async function reconcileSubscriptionActivation(uid, subscriptionData, env, event
       };
     }
 
-    // Guard 2: Stale/out-of-order/unverifiable event check
+    // Guard 2: Stale/out-of-order/unverifiable WEBHOOK event check.
+    // Server-authoritative fetches (verify/ensure/restore) are the current
+    // Razorpay state and are applied directly (F-006).
     if (isEventStale(existingFields, incomingEventTimeMs)) {
-      console.warn(`Stale or unverifiable activation/charged event ignored (event time: ${incomingEventTimeMs}).`);
+      logBillingAnomaly("stale_event_ignored", { handler: "activation", subscriptionId: subId || null, eventId, eventTimeMs: incomingEventTimeMs });
       return {
         success: true,
         message: "Ignored stale or out-of-order webhook event.",
@@ -4089,6 +5229,20 @@ async function reconcileSubscriptionActivation(uid, subscriptionData, env, event
   }
   if (typeof subscriptionData.current_end === "number" && subscriptionData.current_end > 0) {
     endMs = subscriptionData.current_end < 1e12 ? subscriptionData.current_end * 1000 : subscriptionData.current_end;
+  }
+
+  const isIntro = !!(subscriptionData.isIntroCharge || subscriptionData.isIntroductoryAccess);
+
+  // For introductory trial subscriptions where Razorpay has not yet started the first cycle (future start_at):
+  if (isIntro && (!startMs || !endMs)) {
+    const nowMs = Date.now();
+    startMs = nowMs;
+    if (typeof subscriptionData.start_at === "number" && subscriptionData.start_at > 0) {
+      const startAtMs = subscriptionData.start_at < 1e12 ? subscriptionData.start_at * 1000 : subscriptionData.start_at;
+      endMs = startAtMs > nowMs ? startAtMs : nowMs + (7 * 24 * 60 * 60 * 1000);
+    } else {
+      endMs = nowMs + (7 * 24 * 60 * 60 * 1000);
+    }
   }
 
   // If Razorpay omitted current_start/current_end, fall back to existing valid stored periods only if for the same subscription
@@ -4120,12 +5274,22 @@ async function reconcileSubscriptionActivation(uid, subscriptionData, env, event
     };
   }
 
+  const isYearly = typeof planId === "string" && (
+    planId.includes("year") ||
+    planId === env.RAZORPAY_STANDARD_YEARLY_PLAN_ID ||
+    planId === env.RAZORPAY_PROMOTIONAL_YEARLY_PLAN_ID ||
+    planId === env.RAZORPAY_YEARLY_PLAN_ID ||
+    subscriptionData.notes?.plan_type === "yearly"
+  );
   const durationDays = (endMs - startMs) / (24 * 60 * 60 * 1000);
-  if (durationDays < 26 || durationDays > 65) {
-    console.warn(`Activation rejected: Non-monthly billing cycle duration detected (${durationDays} days).`);
+  const isValidMonthly = !isYearly && (durationDays >= 26 && durationDays <= 65);
+  const isValidYearly = isYearly && (durationDays >= 350 && durationDays <= 380);
+  const isValidTrial = (subscriptionData.isIntroCharge || subscriptionData.isIntroductoryAccess) && (durationDays >= 6 && durationDays <= 8);
+  if (!isValidMonthly && !isValidTrial && !isValidYearly) {
+    console.warn(`Activation rejected: Non-monthly, non-yearly and non-trial billing cycle duration detected (${durationDays} days).`);
     return {
       success: false,
-      message: "Subscription billing period is not a valid monthly interval.",
+      message: "Subscription billing period is not a valid monthly, yearly interval or 7-day trial.",
       status: existingFields?.subscriptionStatus?.stringValue || "INCOMPLETE"
     };
   }
@@ -4153,6 +5317,59 @@ async function reconcileSubscriptionActivation(uid, subscriptionData, env, event
     updatedAt: { timestampValue: now.toISOString() }
   };
 
+  // All verified subscription activations permanently consume trial eligibility
+  fields.trialConsumed = { booleanValue: true };
+  if (isIntro) {
+    fields.trialConsumedAt = { timestampValue: now.toISOString() };
+    recordTrialRegistry(uid, new Date(endMs).toISOString(), env).catch(() => {});
+  } else {
+    recordTrialRegistry(uid, new Date(endMs).toISOString(), env).catch(() => {});
+  }
+
+  // F-004: Razorpay's `paid_count` (number of billing cycles charged) is the
+  // authoritative cycle counter. Locally incremented counts drift when
+  // /verify-subscription wins the activation race and the first charged
+  // webhook is not counted.
+  const authoritativePaidCount = getAuthoritativePaidCount(subscriptionData);
+
+  const couponCode = subscriptionData.couponCode || subscriptionData.notes?.coupon_code;
+  if (couponCode) {
+    fields.couponCode = { stringValue: couponCode };
+    fields.isIntroductoryAccess = { booleanValue: isIntro };
+    const existingCouponStatus = existingFields?.couponRedemptionStatus?.stringValue;
+    if (existingCouponStatus === "CONFIRMED") {
+      fields.couponRedemptionStatus = { stringValue: "CONFIRMED" };
+    } else {
+      fields.couponRedemptionStatus = { stringValue: existingCouponStatus || "PENDING" };
+    }
+    if (authoritativePaidCount !== null) {
+      fields.renewalCount = { integerValue: authoritativePaidCount.toString() };
+    } else if (subscriptionData.isChargedRenewal && !isIntro) {
+      const prevRenewals = existingFields?.renewalCount?.integerValue
+        ? parseInt(existingFields.renewalCount.integerValue, 10)
+        : 0;
+      fields.renewalCount = { integerValue: (prevRenewals + 1).toString() };
+    } else if (!existingFields?.renewalCount) {
+      fields.renewalCount = { integerValue: "0" };
+    }
+  } else if (existingFields?.couponCode?.stringValue) {
+    fields.couponCode = existingFields.couponCode;
+    fields.isIntroductoryAccess = { booleanValue: isIntro };
+    if (existingFields?.couponRedemptionStatus?.stringValue) {
+      fields.couponRedemptionStatus = existingFields.couponRedemptionStatus;
+    }
+    if (authoritativePaidCount !== null) {
+      fields.renewalCount = { integerValue: authoritativePaidCount.toString() };
+    } else if (subscriptionData.isChargedRenewal && !isIntro) {
+      const prevRenewals = existingFields?.renewalCount?.integerValue
+        ? parseInt(existingFields.renewalCount.integerValue, 10)
+        : 0;
+      fields.renewalCount = { integerValue: (prevRenewals + 1).toString() };
+    }
+  } else {
+    fields.isIntroductoryAccess = { booleanValue: isIntro };
+  }
+
   if (latestPaymentId) {
     fields.latestPaymentId = { stringValue: latestPaymentId };
   }
@@ -4162,12 +5379,26 @@ async function reconcileSubscriptionActivation(uid, subscriptionData, env, event
   if (eventId) {
     fields.lastWebhookEventId = { stringValue: eventId };
   }
-  if (incomingEventTimeMs) {
-    fields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
-  }
+  applyEventOrderingFields(fields, serverAuthoritative, incomingEventTimeMs, now);
 
   await updateFirestoreSubscription(uid, fields, env);
-  await recordSubscriptionUidMap(subId, uid, planId, env);
+  await recordSubscriptionUidMap(
+    subId,
+    uid,
+    planId,
+    env,
+    couponCode || existingFields?.couponCode?.stringValue || null,
+    fields.couponRedemptionStatus?.stringValue || null,
+    latestPaymentId || null
+  );
+  // F-002: map payment -> owner/subscription so later payment-scoped
+  // refund/dispute webhooks can be attributed. Non-fatal.
+  if (latestPaymentId && latestPaymentId.startsWith("pay_") && subId) {
+    const mapRes = await recordPaymentUidMap(latestPaymentId, uid, subId, env).catch(() => null);
+    if (!mapRes?.success) {
+      logBillingAnomaly("payment_map_write_failed", { subscriptionId: subId, paymentId: latestPaymentId });
+    }
+  }
 
   return {
     success: true,
@@ -4190,15 +5421,22 @@ async function reconcileSubscriptionPending(uid, subId, env, eventId = null, eve
   }
 
   const existingFields = await getFirestoreSubscription(uid, env);
-  const incomingEventTimeMs = extractAuthoritativeEventTimeMs(null, eventPayload);
+  const serverAuthoritative = isServerAuthoritativeReconcile(eventPayload);
+  const incomingEventTimeMs = serverAuthoritative
+    ? getServerFetchEventTimeMs()
+    : extractAuthoritativeEventTimeMs(null, eventPayload);
 
   if (existingFields && existingFields.exists) {
     const existingStatus = existingFields.subscriptionStatus?.stringValue;
     if (existingStatus === "CANCELLED" || existingStatus === "HALTED") {
       return { success: true, message: "Subscription already terminal.", status: existingStatus };
     }
-    if (isEventStale(existingFields, incomingEventTimeMs)) {
-      console.warn("Stale or unverifiable pending event ignored.");
+    if (isForeignSubscriptionEvent(existingFields, subId)) {
+      logBillingAnomaly("foreign_subscription_event_ignored", { handler: "pending", subscriptionId: subId || null, eventId });
+      return { success: true, message: "Event does not match the current subscription.", status: existingStatus };
+    }
+    if (isEventStale(existingFields, incomingEventTimeMs, { allowEqual: true })) {
+      logBillingAnomaly("stale_event_ignored", { handler: "pending", subscriptionId: subId || null, eventId, eventTimeMs: incomingEventTimeMs });
       return { success: true, message: "Ignored stale pending event.", status: existingStatus };
     }
   }
@@ -4211,9 +5449,7 @@ async function reconcileSubscriptionPending(uid, subId, env, eventId = null, eve
   if (eventId) {
     fields.lastWebhookEventId = { stringValue: eventId };
   }
-  if (incomingEventTimeMs) {
-    fields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
-  }
+  applyEventOrderingFields(fields, serverAuthoritative, incomingEventTimeMs, now);
 
   await updateFirestoreSubscription(uid, fields, env);
   return { success: true, message: "Subscription marked PENDING (in grace period).", status: "PENDING" };
@@ -4230,15 +5466,22 @@ async function reconcileSubscriptionHalted(uid, subId, env, eventId = null, even
   }
 
   const existingFields = await getFirestoreSubscription(uid, env);
-  const incomingEventTimeMs = extractAuthoritativeEventTimeMs(null, eventPayload);
+  const serverAuthoritative = isServerAuthoritativeReconcile(eventPayload);
+  const incomingEventTimeMs = serverAuthoritative
+    ? getServerFetchEventTimeMs()
+    : extractAuthoritativeEventTimeMs(null, eventPayload);
 
   if (existingFields && existingFields.exists) {
     const existingStatus = existingFields.subscriptionStatus?.stringValue;
     if (existingStatus === "CANCELLED") {
       return { success: true, message: "Subscription already cancelled.", status: "CANCELLED" };
     }
-    if (isEventStale(existingFields, incomingEventTimeMs)) {
-      console.warn("Stale or unverifiable halted event ignored.");
+    if (isForeignSubscriptionEvent(existingFields, subId)) {
+      logBillingAnomaly("foreign_subscription_event_ignored", { handler: "halted", subscriptionId: subId || null, eventId });
+      return { success: true, message: "Event does not match the current subscription.", status: existingStatus };
+    }
+    if (isEventStale(existingFields, incomingEventTimeMs, { allowEqual: true })) {
+      logBillingAnomaly("stale_event_ignored", { handler: "halted", subscriptionId: subId || null, eventId, eventTimeMs: incomingEventTimeMs });
       return { success: true, message: "Ignored stale halted event.", status: existingStatus };
     }
   }
@@ -4252,9 +5495,7 @@ async function reconcileSubscriptionHalted(uid, subId, env, eventId = null, even
   if (eventId) {
     fields.lastWebhookEventId = { stringValue: eventId };
   }
-  if (incomingEventTimeMs) {
-    fields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
-  }
+  applyEventOrderingFields(fields, serverAuthoritative, incomingEventTimeMs, now);
 
   await updateFirestoreSubscription(uid, fields, env);
   return { success: true, message: "Subscription HALTED. Access revoked.", status: "HALTED" };
@@ -4271,7 +5512,10 @@ async function reconcileSubscriptionCancelled(uid, subId, cancelAtCycleEnd, curr
   }
 
   const existingFields = await getFirestoreSubscription(uid, env);
-  const incomingEventTimeMs = extractAuthoritativeEventTimeMs(null, eventPayload);
+  const serverAuthoritative = isServerAuthoritativeReconcile(eventPayload);
+  const incomingEventTimeMs = serverAuthoritative
+    ? getServerFetchEventTimeMs()
+    : extractAuthoritativeEventTimeMs(null, eventPayload);
 
   if (existingFields && existingFields.exists) {
     const existingStatus = existingFields.subscriptionStatus?.stringValue;
@@ -4279,8 +5523,12 @@ async function reconcileSubscriptionCancelled(uid, subId, cancelAtCycleEnd, curr
       console.warn("Cancellation ignored: subscription was previously refunded and cancelled.");
       return { success: true, message: "Subscription previously refunded and cancelled.", status: "CANCELLED" };
     }
-    if (isEventStale(existingFields, incomingEventTimeMs)) {
-      console.warn("Stale or unverifiable cancellation event ignored.");
+    if (isForeignSubscriptionEvent(existingFields, subId)) {
+      logBillingAnomaly("foreign_subscription_event_ignored", { handler: "cancelled", subscriptionId: subId || null, eventId });
+      return { success: true, message: "Event does not match the current subscription.", status: existingStatus };
+    }
+    if (isEventStale(existingFields, incomingEventTimeMs, { allowEqual: true })) {
+      logBillingAnomaly("stale_event_ignored", { handler: "cancelled", subscriptionId: subId || null, eventId, eventTimeMs: incomingEventTimeMs });
       return { success: true, message: "Ignored stale cancellation event.", status: existingStatus };
     }
   }
@@ -4322,9 +5570,7 @@ async function reconcileSubscriptionCancelled(uid, subId, cancelAtCycleEnd, curr
   if (eventId) {
     fields.lastWebhookEventId = { stringValue: eventId };
   }
-  if (incomingEventTimeMs) {
-    fields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
-  }
+  applyEventOrderingFields(fields, serverAuthoritative, incomingEventTimeMs, now);
 
   await updateFirestoreSubscription(uid, fields, env);
   return {
@@ -4346,10 +5592,17 @@ async function reconcileSubscriptionCompleted(uid, subId, currentEndSec, env, ev
   }
 
   const existingFields = await getFirestoreSubscription(uid, env);
-  const incomingEventTimeMs = extractAuthoritativeEventTimeMs(null, eventPayload);
+  const serverAuthoritative = isServerAuthoritativeReconcile(eventPayload);
+  const incomingEventTimeMs = serverAuthoritative
+    ? getServerFetchEventTimeMs()
+    : extractAuthoritativeEventTimeMs(null, eventPayload);
 
-  if (existingFields && existingFields.exists && isEventStale(existingFields, incomingEventTimeMs)) {
-    console.warn("Stale or unverifiable completed event ignored.");
+  if (existingFields && existingFields.exists && isForeignSubscriptionEvent(existingFields, subId)) {
+    logBillingAnomaly("foreign_subscription_event_ignored", { handler: "completed", subscriptionId: subId || null, eventId });
+    return { success: true, message: "Event does not match the current subscription.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
+  }
+  if (existingFields && existingFields.exists && isEventStale(existingFields, incomingEventTimeMs, { allowEqual: true })) {
+    logBillingAnomaly("stale_event_ignored", { handler: "completed", subscriptionId: subId || null, eventId, eventTimeMs: incomingEventTimeMs });
     return { success: true, message: "Ignored stale completed event.", status: existingFields.subscriptionStatus?.stringValue || "EXPIRED" };
   }
 
@@ -4372,9 +5625,7 @@ async function reconcileSubscriptionCompleted(uid, subId, currentEndSec, env, ev
   if (eventId) {
     fields.lastWebhookEventId = { stringValue: eventId };
   }
-  if (incomingEventTimeMs) {
-    fields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
-  }
+  applyEventOrderingFields(fields, serverAuthoritative, incomingEventTimeMs, now);
 
   await updateFirestoreSubscription(uid, fields, env);
   return { success: true, message: "Subscription completed cycle count.", status: fields.subscriptionStatus.stringValue };
@@ -4390,7 +5641,10 @@ async function reconcileSubscriptionRefund(uid, paymentId, refundId, env, eventI
   }
 
   const existingFields = await getFirestoreSubscription(uid, env);
-  const incomingEventTimeMs = extractAuthoritativeEventTimeMs(null, eventPayload);
+  const serverAuthoritative = isServerAuthoritativeReconcile(eventPayload);
+  const incomingEventTimeMs = serverAuthoritative
+    ? getServerFetchEventTimeMs()
+    : extractAuthoritativeEventTimeMs(null, eventPayload);
 
   if (!existingFields?.exists) {
     return { success: true, message: "Refund does not match an existing subscription.", status: "IGNORED" };
@@ -4405,7 +5659,8 @@ async function reconcileSubscriptionRefund(uid, paymentId, refundId, env, eventI
     return { success: true, message: "Refund does not match the current subscription payment.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
   }
 
-  if (isEventStale(existingFields, incomingEventTimeMs)) {
+  if (isEventStale(existingFields, incomingEventTimeMs, { allowEqual: true })) {
+    logBillingAnomaly("stale_event_ignored", { handler: "refund", subscriptionId: currentSubId || null, eventId, eventTimeMs: incomingEventTimeMs });
     return { success: true, message: "Ignored stale or out-of-order refund event.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
   }
 
@@ -4441,12 +5696,227 @@ async function reconcileSubscriptionRefund(uid, paymentId, refundId, env, eventI
   if (eventId) {
     fields.lastWebhookEventId = { stringValue: eventId };
   }
-  if (incomingEventTimeMs) {
-    fields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
-  }
+  applyEventOrderingFields(fields, serverAuthoritative, incomingEventTimeMs, now);
 
   await updateFirestoreSubscription(uid, fields, env);
   return { success: true, message: "Subscription revoked due to refund.", status: "CANCELLED" };
+}
+
+/**
+ * Reconcile dispute events on payments and subscriptions
+ */
+async function reconcileDisputeEvent(uid, paymentId, disputeEntity, eventType, env, eventId = null, eventPayload = null, expectedSubId = "") {
+  const disputeId = disputeEntity?.id || (typeof disputeEntity === "string" ? disputeEntity : "");
+  if (!disputeId) {
+    return { success: false, reason: "MISSING_DISPUTE_ID" };
+  }
+
+  const accountDoc = await getFirestoreAccountStatus(uid, env);
+  if (accountDoc?.accountStatus?.stringValue === "DELETED" || accountDoc?.purgeState?.stringValue === "COMPLETED") {
+    return { success: true, message: "Account is permanently deleted. Dispute event ignored.", status: "CANCELLED" };
+  }
+
+  const existingFields = await getFirestoreSubscription(uid, env);
+  const incomingEventTimeMs = extractAuthoritativeEventTimeMs(disputeEntity, eventPayload);
+
+  if (!existingFields?.exists) {
+    return { success: true, message: "Dispute does not match an existing subscription.", status: "IGNORED" };
+  }
+
+  const currentSubId = existingFields.subscriptionId?.stringValue || "";
+  const currentPaymentId = existingFields.latestPaymentId?.stringValue || "";
+
+  // If subscription ID is specified and mismatches, ignore
+  if (expectedSubId && currentSubId && expectedSubId !== currentSubId) {
+    return { success: true, message: "Dispute does not match the current subscription.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
+  }
+
+  // Older payment dispute isolation:
+  // If the disputed payment is NOT the latestPaymentId backing the current active entitlement,
+  // record the dispute against the payment document but DO NOT revoke the newer paid cycle.
+  const isOlderPaymentDispute = Boolean(currentPaymentId && paymentId && currentPaymentId !== paymentId);
+
+  // Monotonic event ordering guard (against older events on the subscription)
+  if (isEventStale(existingFields, incomingEventTimeMs, { allowEqual: true })) {
+    logBillingAnomaly("stale_event_ignored", { handler: "dispute", subscriptionId: currentSubId || null, eventId, eventTimeMs: incomingEventTimeMs });
+    return { success: true, message: "Ignored stale or out-of-order dispute event.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
+  }
+
+  const now = new Date();
+  const disputeDocPath = `users/${uid}/subscription_disputes/${disputeId}`;
+
+  // Read existing dispute document if present to protect against out-of-order dispute progression
+  const existingDisputeDoc = await getFirestoreDocument(disputeDocPath, env).catch(() => null);
+  if (existingDisputeDoc?.exists) {
+    const existingDisputeStatus = existingDisputeDoc.fields?.status?.stringValue;
+    const existingDisputeTime = existingDisputeDoc.fields?.lastEventTimestamp?.timestampValue
+      ? new Date(existingDisputeDoc.fields.lastEventTimestamp.timestampValue).getTime()
+      : 0;
+
+    // Reject out-of-order events on the same dispute
+    if (incomingEventTimeMs && existingDisputeTime && incomingEventTimeMs <= existingDisputeTime) {
+      return { success: true, message: "Ignored stale event for this dispute.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
+    }
+
+    // Terminal dispute cannot be reopened by an older action_required or under_review
+    if ((existingDisputeStatus === "won" || existingDisputeStatus === "lost" || existingDisputeStatus === "closed") &&
+        (eventType === "payment.dispute.under_review" || eventType === "payment.dispute.action_required" || eventType === "payment.dispute.created")) {
+      return { success: true, message: "Dispute already reached terminal status.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
+    }
+  }
+
+  let newDisputeStatus = "under_review";
+  if (eventType === "payment.dispute.created") newDisputeStatus = "created";
+  else if (eventType === "payment.dispute.under_review") newDisputeStatus = "under_review";
+  else if (eventType === "payment.dispute.action_required") newDisputeStatus = "action_required";
+  else if (eventType === "payment.dispute.won") newDisputeStatus = "won";
+  else if (eventType === "payment.dispute.lost") newDisputeStatus = "lost";
+  else if (eventType === "payment.dispute.closed") {
+    // Determine actual authoritative outcome for dispute.closed
+    const rawStatus = (disputeEntity?.status || "").toLowerCase();
+    if (rawStatus === "won") newDisputeStatus = "won";
+    else if (rawStatus === "lost") newDisputeStatus = "lost";
+    else newDisputeStatus = "closed_ambiguous";
+  }
+
+  // Record / update dispute record in Firestore subcollection
+  const disputeFields = {
+    disputeId: { stringValue: disputeId },
+    paymentId: { stringValue: paymentId },
+    subscriptionId: { stringValue: expectedSubId || currentSubId },
+    status: { stringValue: newDisputeStatus },
+    rawStatus: { stringValue: disputeEntity?.status || "" },
+    reasonCode: { stringValue: disputeEntity?.reason_code || "" },
+    amount: { integerValue: String(disputeEntity?.amount || 0) },
+    currency: { stringValue: disputeEntity?.currency || "INR" },
+    updatedAt: { timestampValue: now.toISOString() }
+  };
+  if (eventId) disputeFields.lastWebhookEventId = { stringValue: eventId };
+  if (incomingEventTimeMs) disputeFields.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
+
+  await setFirestoreDocument(disputeDocPath, disputeFields, env);
+
+  // If this dispute belongs to an older payment, the current subscription's access is unaffected
+  if (isOlderPaymentDispute) {
+    return {
+      success: true,
+      message: "Dispute recorded against older payment. Current subscription cycle unaffected.",
+      status: existingFields.subscriptionStatus?.stringValue || "ACTIVE",
+      olderPaymentDispute: true
+    };
+  }
+
+  // Handle entitlement impact on the CURRENT subscription:
+  if (newDisputeStatus === "created" || newDisputeStatus === "under_review" || newDisputeStatus === "action_required" || newDisputeStatus === "closed_ambiguous") {
+    // Conservative hold: apply dispute hold while unresolved
+    const subPatch = {
+      disputeHold: { booleanValue: true },
+      disputeId: { stringValue: disputeId },
+      disputedPaymentId: { stringValue: paymentId },
+      updatedAt: { timestampValue: now.toISOString() }
+    };
+    if (eventId) subPatch.lastWebhookEventId = { stringValue: eventId };
+    if (incomingEventTimeMs) subPatch.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
+
+    await updateFirestoreSubscription(uid, subPatch, env);
+    return { success: true, message: "Dispute hold applied.", status: existingFields.subscriptionStatus?.stringValue || "ACTIVE", disputeHold: true };
+  }
+
+  if (newDisputeStatus === "lost") {
+    // Dispute lost: Revoke entitlement backed by the disputed payment immediately.
+    // If subscription is still active on Razorpay, cancel it to prevent recurring billing on lost token.
+    if (currentSubId && currentSubId.startsWith("sub_")) {
+      const credValidation = validateRazorpayCredentials(env);
+      if (credValidation.valid) {
+        try {
+          const authHeaderValue = "Basic " + btoa(`${credValidation.keyId}:${credValidation.keySecret}`);
+          await fetch(`https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(currentSubId)}/cancel`, {
+            method: "POST",
+            headers: { "Authorization": authHeaderValue, "Content-Type": "application/json" },
+            body: JSON.stringify({ cancel_at_cycle_end: 0 })
+          });
+        } catch (err) {
+          console.warn("Failed to auto-cancel Razorpay subscription upon lost dispute:", err?.name || "Error");
+        }
+      }
+    }
+
+    const subPatch = {
+      subscriptionStatus: { stringValue: "CANCELLED" },
+      premium: { booleanValue: false },
+      currentPeriodEnd: { timestampValue: now.toISOString() },
+      disputeHold: { booleanValue: false },
+      disputeLostAt: { timestampValue: now.toISOString() },
+      disputeLostId: { stringValue: disputeId },
+      disputedPaymentId: { stringValue: paymentId },
+      updatedAt: { timestampValue: now.toISOString() }
+    };
+    if (eventId) subPatch.lastWebhookEventId = { stringValue: eventId };
+    if (incomingEventTimeMs) subPatch.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
+
+    await updateFirestoreSubscription(uid, subPatch, env);
+    return { success: true, message: "Subscription revoked due to lost dispute.", status: "CANCELLED" };
+  }
+
+  if (newDisputeStatus === "won") {
+    // Dispute won: Do NOT blindly activate premium.
+    // Check if subscription was refunded or cancelled independently.
+    if (existingFields.refundedAt || existingFields.subscriptionStatus?.stringValue === "CANCELLED" || existingFields.subscriptionStatus?.stringValue === "EXPIRED") {
+      // Clear dispute hold but PRESERVE refunded/cancelled/expired state
+      const subPatch = {
+        disputeHold: { booleanValue: false },
+        disputeResolvedAt: { timestampValue: now.toISOString() },
+        disputeWonId: { stringValue: disputeId },
+        updatedAt: { timestampValue: now.toISOString() }
+      };
+      if (eventId) subPatch.lastWebhookEventId = { stringValue: eventId };
+      if (incomingEventTimeMs) subPatch.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
+
+      await updateFirestoreSubscription(uid, subPatch, env);
+      return { success: true, message: "Dispute won recorded. Maintained refunded/cancelled state.", status: existingFields.subscriptionStatus?.stringValue || "CANCELLED" };
+    }
+
+    // Check if there are other unresolved disputes for this user
+    const otherDisputes = await listFirestoreDocuments(`users/${uid}/subscription_disputes`, env, 10).catch(() => []);
+    let hasOtherOpenDispute = false;
+    for (const d of otherDisputes) {
+      const dName = d.name.split("/").pop();
+      if (dName === disputeId) continue;
+      const dStatus = d.fields?.status?.stringValue;
+      if (dStatus === "created" || dStatus === "under_review" || dStatus === "action_required" || dStatus === "closed_ambiguous") {
+        hasOtherOpenDispute = true;
+        break;
+      }
+    }
+
+    if (hasOtherOpenDispute) {
+      // Retain hold because another dispute is still open
+      return { success: true, message: "Dispute won, but another dispute remains unresolved.", status: existingFields.subscriptionStatus?.stringValue || "ACTIVE", disputeHold: true };
+    }
+
+    // Re-establish entitlement ONLY through authoritative period validity check
+    const currentPeriodEndMs = extractFieldTimestampMs(existingFields.currentPeriodEnd || existingFields.currentPeriodEndDate);
+    const nowMs = Date.now();
+    const isStillInPeriod = currentPeriodEndMs > nowMs;
+    const isLegitimatePaid = existingFields.subscriptionStatus?.stringValue === "ACTIVE" && isStillInPeriod;
+
+    const subPatch = {
+      disputeHold: { booleanValue: false },
+      disputeResolvedAt: { timestampValue: now.toISOString() },
+      disputeWonId: { stringValue: disputeId },
+      updatedAt: { timestampValue: now.toISOString() }
+    };
+    if (isLegitimatePaid) {
+      subPatch.premium = { booleanValue: true };
+    }
+    if (eventId) subPatch.lastWebhookEventId = { stringValue: eventId };
+    if (incomingEventTimeMs) subPatch.lastEventTimestamp = { timestampValue: new Date(incomingEventTimeMs).toISOString() };
+
+    await updateFirestoreSubscription(uid, subPatch, env);
+    return { success: true, message: "Dispute hold lifted.", status: existingFields.subscriptionStatus?.stringValue || "ACTIVE", disputeHold: false };
+  }
+
+  return { success: true, message: "Dispute processed.", status: existingFields.subscriptionStatus?.stringValue || "UNKNOWN" };
 }
 
 // ---------------------------------------------------------------------------
@@ -4498,6 +5968,7 @@ export default {
       
       // Endpoints requiring JSON body payloads:
       const bodyEndpoints = [
+        "/api/coupon/validate",
         "/api/razorpay-webhook",
         "/api/create-subscription",
         "/api/verify-subscription",
@@ -4665,31 +6136,61 @@ export default {
         let paymentEntity = eventPayload.payload?.payment?.entity;
         const orderEntity = eventPayload.payload?.order?.entity;
         const refundEntity = eventPayload.payload?.refund?.entity;
+        const disputeEntity = eventPayload.payload?.dispute?.entity;
 
-        const paymentId = paymentEntity?.id || refundEntity?.payment_id || "";
+        const isDisputeEvent = eventType.startsWith("payment.dispute.");
+        let paymentId = paymentEntity?.id || refundEntity?.payment_id || disputeEntity?.payment_id || "";
         const isRefundEvent = eventType === "refund.processed" || eventType === "refund.created" || eventType === "refund.failed";
-        if (isRefundEvent && !paymentEntity && paymentId) {
+        if ((isRefundEvent || isDisputeEvent) && !paymentEntity && paymentId) {
           const credentials = validateRazorpayCredentials(env);
-          if (!credentials.valid) throw new Error("Refund payment lookup configuration is unavailable.");
-          const authHeaderValue = "Basic " + btoa(`${credentials.keyId}:${credentials.keySecret}`);
-          const paymentResponse = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
-            headers: { "Authorization": authHeaderValue }
-          });
-          if (!paymentResponse.ok) throw new Error("Refund payment lookup failed.");
-          const fetchedPayment = await paymentResponse.json();
-          if (fetchedPayment?.id !== paymentId) throw new Error("Refund payment lookup returned a mismatched payment.");
-          paymentEntity = fetchedPayment;
+          if (credentials.valid) {
+            try {
+              const authHeaderValue = "Basic " + btoa(`${credentials.keyId}:${credentials.keySecret}`);
+              const paymentResponse = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+                headers: { "Authorization": authHeaderValue }
+              });
+              if (paymentResponse.ok) {
+                const fetchedPayment = await paymentResponse.json();
+                if (fetchedPayment?.id === paymentId) {
+                  paymentEntity = fetchedPayment;
+                }
+              }
+            } catch (payFetchErr) {
+              console.warn("Non-fatal: could not fetch payment entity for webhook:", payFetchErr?.name || "Error");
+            }
+          }
         }
 
-        const subId = subscriptionEntity?.id || paymentEntity?.subscription_id || "";
+        let subId = subscriptionEntity?.id || paymentEntity?.subscription_id || "";
         const orderId = orderEntity?.id || paymentEntity?.order_id || "";
 
-        // Resolve Firebase UID via notes or subscription mapping
+        // Resolve Firebase UID via notes, subscription mapping, or payment map
         const noteUid = subscriptionEntity?.notes?.firebase_uid ||
                         paymentEntity?.notes?.firebase_uid ||
                         orderEntity?.notes?.firebase_uid;
-        const mappedUid = subId ? await lookupSubscriptionUid(subId, env) : "";
+        let mappedUid = subId ? await lookupSubscriptionUid(subId, env) : "";
         let firebaseUid = noteUid;
+
+        // F-002: refunds and disputes arrive as payment-scoped envelopes
+        // (refund+payment / payment+dispute) with no subscription entity, so
+        // resolve the owner and subscription from the payment map recorded
+        // when the charge was reconciled.
+        if ((isDisputeEvent || isRefundEvent) && paymentId && (!subId || (!firebaseUid && !mappedUid))) {
+          const payDetails = await lookupPaymentDetails(paymentId, env).catch(() => null);
+          if (payDetails?.subscriptionId && !subId) {
+            subId = payDetails.subscriptionId;
+            mappedUid = await lookupSubscriptionUid(subId, env);
+          }
+        }
+        if (isDisputeEvent && !firebaseUid && !mappedUid && paymentId) {
+          const payDetails = await lookupPaymentDetails(paymentId, env).catch(() => null);
+          if (payDetails?.firebaseUid) {
+            firebaseUid = payDetails.firebaseUid;
+            if (!subId && payDetails.subscriptionId) {
+              subId = payDetails.subscriptionId;
+            }
+          }
+        }
 
         if (isRefundEvent && noteUid && mappedUid && noteUid !== mappedUid) {
           console.warn("Refund webhook ownership conflict between Razorpay notes and subscription mapping.");
@@ -4728,6 +6229,54 @@ export default {
             if (firebaseUid && subId) {
               const mappingResult = await recordSubscriptionUidMap(subId, firebaseUid, subscriptionEntity?.plan_id, env);
               if (!mappingResult.success) throw new Error("Failed to persist subscription ownership mapping.");
+
+              // Check if payment was captured for introductory trial charge
+              if (paymentEntity && paymentEntity.status === "captured" && paymentEntity.amount === INTRODUCTORY_TRIAL_AMOUNT_PAISE) {
+                const introResult = await reconcileSubscriptionActivation(firebaseUid, {
+                  id: subId,
+                  plan_id: subscriptionEntity?.plan_id || "plan_monthly",
+                  latestPaymentId: paymentId,
+                  start_at: subscriptionEntity?.start_at,
+                  current_start: subscriptionEntity?.current_start,
+                  current_end: subscriptionEntity?.current_end,
+                  charge_at: subscriptionEntity?.charge_at,
+                  ended_at: subscriptionEntity?.ended_at,
+                  paid_count: subscriptionEntity?.paid_count,
+                  couponCode: subscriptionEntity?.notes?.coupon_code || paymentEntity?.notes?.coupon_code || null,
+                  isChargedRenewal: false,
+                  isIntroCharge: true
+                }, env, eventId, eventPayload);
+                if (!introResult?.success) throw new Error("Introductory trial activation reconciliation did not complete.");
+                const authCoupon = subscriptionEntity?.notes?.coupon_code || paymentEntity?.notes?.coupon_code || null;
+                if (authCoupon && paymentId) {
+                  await processCouponRedemptionOutcome(
+                    firebaseUid,
+                    authCoupon,
+                    subId,
+                    paymentId,
+                    env,
+                    true // webhook: throw on transient failure to trigger gateway retry
+                  );
+                }
+                outcome = { status: "processed_authenticated_active", subscription_id: subId };
+                break;
+              }
+
+              // Otherwise record mandate status without granting premium prematurely
+              const existingSub = await getFirestoreSubscription(firebaseUid, env).catch(() => null);
+              if (!existingSub?.exists || existingSub?.subscriptionStatus?.stringValue !== "ACTIVE") {
+                const now = new Date();
+                const fields = {
+                  subscriptionId: { stringValue: subId },
+                  planId: { stringValue: subscriptionEntity?.plan_id || "plan_monthly" },
+                  mandateStatus: { stringValue: "AUTHENTICATED" },
+                  updatedAt: { timestampValue: now.toISOString() }
+                };
+                if (paymentId) {
+                  fields.latestPaymentId = { stringValue: paymentId };
+                }
+                await updateFirestoreSubscription(firebaseUid, fields, env);
+              }
             }
             outcome = { status: "processed_authenticated", subscription_id: subId };
             break;
@@ -4741,26 +6290,113 @@ export default {
               break;
             }
 
-            const configuredPlanId = env.RAZORPAY_PLAN_ID?.trim();
-            if (configuredPlanId && subscriptionEntity?.plan_id && subscriptionEntity.plan_id !== configuredPlanId) {
-              console.warn(`Webhook plan mismatch: expected ${configuredPlanId}, got ${subscriptionEntity.plan_id}`);
-              outcome = { status: "ignored_plan_mismatch" };
-              break;
+            // Validate plan match against configured standard or promotional plans
+            const configuredStandardPlan = (env.RAZORPAY_STANDARD_PLAN_ID || env.RAZORPAY_PLAN_ID)?.trim();
+            const configuredPromoPlan = (env.RAZORPAY_PROMOTIONAL_PLAN_ID || env.RAZORPAY_PLAN_ID)?.trim();
+            const configuredStandardYearlyPlan = (env.RAZORPAY_STANDARD_YEARLY_PLAN_ID || env.RAZORPAY_YEARLY_PLAN_ID || "plan_yearly_std_349")?.trim();
+            const configuredPromoYearlyPlan = (env.RAZORPAY_PROMOTIONAL_YEARLY_PLAN_ID || env.RAZORPAY_YEARLY_PLAN_ID || "plan_yearly_promo_249")?.trim();
+            const incomingPlanId = subscriptionEntity?.plan_id;
+            const validPlanIds = [
+              configuredStandardPlan,
+              configuredPromoPlan,
+              configuredStandardYearlyPlan,
+              configuredPromoYearlyPlan,
+              env.RAZORPAY_PLAN_ID?.trim(),
+              env.RAZORPAY_YEARLY_PLAN_ID?.trim(),
+              "plan_monthly",
+              "plan_yearly"
+            ].filter(Boolean);
+
+            if (incomingPlanId && validPlanIds.length > 0) {
+              if (!validPlanIds.includes(incomingPlanId)) {
+                console.warn(`Webhook plan mismatch: incoming ${incomingPlanId} does not match accepted plans.`);
+                outcome = { status: "ignored_plan_mismatch" };
+                break;
+              }
             }
 
-            if (paymentEntity) {
+            // Resolve coupon details if attached
+            const webhookCoupon = subscriptionEntity?.notes?.coupon_code || paymentEntity?.notes?.coupon_code;
+            const webhookSubDetails = subId ? await lookupSubscriptionDetails(subId, env).catch(() => null) : null;
+            const resolvedWebhookCoupon = webhookCoupon || webhookSubDetails?.couponCode || null;
+
+            // Fetch existing subscription to check cycle context
+            const existingUserSub = await getFirestoreSubscription(firebaseUid, env).catch(() => null);
+            const currentRenewalCount = existingUserSub?.renewalCount?.integerValue
+              ? parseInt(existingUserSub.renewalCount.integerValue, 10)
+              : 0;
+
+            const isYearlyPlan = incomingPlanId === configuredStandardYearlyPlan ||
+                                incomingPlanId === configuredPromoYearlyPlan ||
+                                incomingPlanId === "plan_yearly" ||
+                                subscriptionEntity?.notes?.plan_type === "yearly";
+
+            if (paymentEntity && typeof paymentEntity.amount === "number") {
               if (paymentEntity.currency && paymentEntity.currency !== EXPECTED_PLAN_CURRENCY) {
                 console.warn(`Webhook payment currency mismatch: expected ${EXPECTED_PLAN_CURRENCY}, got ${paymentEntity.currency}`);
                 outcome = { status: "ignored_currency_mismatch" };
                 break;
               }
-              if (typeof paymentEntity.amount === "number" && paymentEntity.amount !== EXPECTED_PLAN_AMOUNT_PAISE) {
-                console.warn(`Webhook payment amount mismatch: expected ${EXPECTED_PLAN_AMOUNT_PAISE}, got ${paymentEntity.amount}`);
+              const payAmount = paymentEntity.amount;
+
+              // Introductory trial authorization / upfront charge: ₹2 (200 paise)
+              const isIntroductoryPayment = (payAmount === INTRODUCTORY_TRIAL_AMOUNT_PAISE);
+
+              // Recurring cycle validation
+              let isAcceptedAmount = false;
+              let promoExpectation = null;
+              if (isIntroductoryPayment) {
+                isAcceptedAmount = true;
+              } else if (isYearlyPlan) {
+                if (resolvedWebhookCoupon) {
+                  // Promotional Yearly: ₹249 (24900 paise) indefinitely for every renewal
+                  isAcceptedAmount = (payAmount === PROMOTIONAL_YEARLY_PLAN_AMOUNT_PAISE);
+                } else {
+                  // Standard Yearly: ₹349 (34900 paise) indefinitely
+                  isAcceptedAmount = (payAmount === STANDARD_YEARLY_PLAN_AMOUNT_PAISE);
+                }
+              } else if (resolvedWebhookCoupon) {
+                // Promotional Monthly: paid cycles 1-3 at ₹19 (1900 paise),
+                // cycle 4 onwards at ₹29 (2900 paise). F-004: the cycle
+                // number comes from Razorpay `paid_count` on the subscription
+                // entity, not from a locally incremented counter that misses
+                // a cycle when /verify-subscription wins the activation race.
+                promoExpectation = resolvePromoMonthlyExpectedAmount({
+                  paidCount: getAuthoritativePaidCount(subscriptionEntity),
+                  storedRenewalCount: currentRenewalCount,
+                  paymentId,
+                  storedLatestPaymentId: existingUserSub?.latestPaymentId?.stringValue || ""
+                });
+                isAcceptedAmount = (payAmount === promoExpectation.expected);
+              } else {
+                // Standard Monthly: ₹39 (3900 paise) indefinitely
+                isAcceptedAmount = (payAmount === STANDARD_PLAN_AMOUNT_PAISE);
+              }
+
+              if (!isAcceptedAmount) {
+                logBillingAnomaly("amount_mismatch", {
+                  handler: "webhook",
+                  eventType,
+                  eventId,
+                  subscriptionId: subId || null,
+                  paymentId: paymentId || null,
+                  receivedPaise: payAmount,
+                  expectedPaise: promoExpectation ? promoExpectation.expected : null,
+                  cycleNumber: promoExpectation ? promoExpectation.cycleNumber : null,
+                  cycleSource: promoExpectation ? promoExpectation.source : null,
+                  paidCount: getAuthoritativePaidCount(subscriptionEntity),
+                  storedRenewalCount: currentRenewalCount,
+                  promo: Boolean(resolvedWebhookCoupon),
+                  yearly: Boolean(isYearlyPlan)
+                });
                 outcome = { status: "ignored_amount_mismatch" };
                 break;
               }
             }
 
+            // If this is the ₹2 introductory charge, it activates the trial and MUST NOT increment the paid renewal cycle counter
+            const isIntroCharge = (paymentEntity?.amount === INTRODUCTORY_TRIAL_AMOUNT_PAISE);
+            const isChargedRenewal = (eventType === "subscription.charged") && !isIntroCharge;
             const result = await reconcileSubscriptionActivation(firebaseUid, {
               id: subId,
               plan_id: subscriptionEntity?.plan_id || "plan_monthly",
@@ -4769,10 +6405,41 @@ export default {
               current_end: subscriptionEntity?.current_end,
               charge_at: subscriptionEntity?.charge_at,
               ended_at: subscriptionEntity?.ended_at,
-              updated_at: subscriptionEntity?.updated_at || paymentEntity?.created_at
+              paid_count: subscriptionEntity?.paid_count,
+              couponCode: resolvedWebhookCoupon,
+              isChargedRenewal: isChargedRenewal,
+              isIntroCharge: isIntroCharge
             }, env, eventId, eventPayload);
 
             if (!result?.success) throw new Error("Subscription activation reconciliation did not complete.");
+
+            // Record coupon redemption if coupon was applied
+            if (resolvedWebhookCoupon && paymentId) {
+              await processCouponRedemptionOutcome(
+                firebaseUid,
+                resolvedWebhookCoupon,
+                subId,
+                paymentId,
+                env,
+                true // webhook: throw on transient failure to trigger gateway retry
+              );
+              const isCapturedPayment = !paymentEntity?.status || paymentEntity.status === "captured";
+              if (isCapturedPayment) {
+                const couponCfg = await getCouponConfig(resolvedWebhookCoupon, env);
+                await markCouponRedemptionClaimed(
+                  firebaseUid,
+                  resolvedWebhookCoupon,
+                  subId,
+                  paymentId,
+                  paymentEntity?.amount || 0,
+                  isChargedRenewal,
+                  couponCfg,
+                  env,
+                  getCouponFirestoreHelpers()
+                );
+              }
+            }
+
             outcome = { status: "processed", result };
             break;
           }
@@ -4829,6 +6496,11 @@ export default {
 
           // 8. Payment Failed Notification
           case "payment.failed": {
+            const failedCoupon = subscriptionEntity?.notes?.coupon_code || paymentEntity?.notes?.coupon_code || null;
+            if (failedCoupon) {
+              const couponCfg = await getCouponConfig(failedCoupon, env);
+              await markCouponRedemptionFailed(firebaseUid, failedCoupon, subId, paymentId, "FAILED", couponCfg, env, getCouponFirestoreHelpers());
+            }
             outcome = { status: "processed_payment_failed", payment_id: paymentId };
             break;
           }
@@ -4853,6 +6525,38 @@ export default {
             }
             const result = await reconcileSubscriptionRefund(firebaseUid, paymentId, refundEntity?.id || "refund_auto", env, eventId, eventPayload, subId);
             if (!result?.success) throw new Error("Subscription refund reconciliation did not complete.");
+            const refundCoupon = subscriptionEntity?.notes?.coupon_code || paymentEntity?.notes?.coupon_code || null;
+            if (refundCoupon) {
+              const couponCfg = await getCouponConfig(refundCoupon, env);
+              await markCouponRedemptionRefunded(
+                firebaseUid,
+                refundCoupon,
+                subId,
+                paymentId,
+                refundEntity?.id || "refund_auto",
+                refundEntity?.amount || 0,
+                couponCfg,
+                env,
+                getCouponFirestoreHelpers()
+              );
+            }
+            outcome = { status: "processed", result };
+            break;
+          }
+
+          // Dispute Webhook Lifecycle Events
+          case "payment.dispute.created":
+          case "payment.dispute.under_review":
+          case "payment.dispute.action_required":
+          case "payment.dispute.won":
+          case "payment.dispute.lost":
+          case "payment.dispute.closed": {
+            if (!firebaseUid) {
+              outcome = { status: "ignored_missing_uid" };
+              break;
+            }
+            const result = await reconcileDisputeEvent(firebaseUid, paymentId, disputeEntity, eventType, env, eventId, eventPayload, subId);
+            if (!result?.success) throw new Error("Dispute reconciliation did not complete.");
             outcome = { status: "processed", result };
             break;
           }
@@ -4879,6 +6583,7 @@ export default {
       // UNKNOWN ENDPOINT CHECK: Fast 404 & Probe Abuse Protection
       // ---------------------------------------------------------------------
       const KNOWN_AUTH_PATHS = [
+        "/api/coupon/validate",
         "/api/account/status",
         "/api/account/request-deletion",
         "/api/account/cancel-deletion",
@@ -4919,7 +6624,186 @@ export default {
             { "Retry-After": notFoundRateCheck.retryAfterSec.toString() }
           );
         }
-        return jsonResponse({ error: "Not Found" }, 404, request);
+        // ---------------------------------------------------------------------
+      // ADMIN COUPON MANAGEMENT & ANALYTICS ENDPOINTS
+      // Protected by Firebase ID token verification + ADMIN_UIDS allowlist
+      // ---------------------------------------------------------------------
+      if (path.startsWith("/api/admin/")) {
+        const adminAuth = await authenticateAdminRequest(request, env, authenticateRequest);
+        if (!adminAuth.authorized) {
+          return jsonResponse({ error: adminAuth.error }, adminAuth.status, request);
+        }
+
+        const helpers = getCouponFirestoreHelpers();
+
+        // Helper to load all coupons (Firestore + in-memory PROMO19/PROMOYEAR fallback)
+        const loadAllCoupons = async () => {
+          const fsDocs = await listFirestoreDocuments("coupons", env, 1000);
+          const map = new Map();
+          for (const [k, v] of Object.entries(COUPONS)) {
+            map.set(k, computeCouponAnalytics({
+              ...v,
+              isActive: v.active !== false,
+              initialPrice: v.introAmountPaise,
+              renewalPrice: v.renewalAmountPaise,
+              standardPrice: v.standardAmountPaise,
+              yearlyInitialPrice: v.yearlyIntroAmountPaise,
+              yearlyRenewalPrice: v.yearlyRenewalAmountPaise,
+              yearlyStandardPrice: v.yearlyStandardAmountPaise,
+              maxClaims: v.maxRedemptions || 0,
+              successfulClaims: 0,
+              totalApplications: 0,
+              totalPaymentAttempts: 0,
+              failedPayments: 0,
+              abandonedCheckouts: 0,
+              refundCount: 0,
+              totalRevenuePaise: 0,
+              initialRevenuePaise: 0,
+              renewalRevenuePaise: 0,
+              refundedRevenuePaise: 0
+            }));
+          }
+          for (const doc of fsDocs) {
+            const norm = normalizeCouponDoc(doc, env);
+            if (norm) {
+              map.set(norm.code, computeCouponAnalytics(norm));
+            }
+          }
+          return Array.from(map.values());
+        };
+
+        if (path === "/api/admin/coupons" && request.method === "GET") {
+          const coupons = await loadAllCoupons();
+          return jsonResponse({ coupons }, 200, request);
+        }
+
+        if (path === "/api/admin/coupons" && request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const rawCode = typeof body.code === "string" ? body.code.trim().toUpperCase() : "";
+          if (!/^[A-Z0-9_-]{3,30}$/.test(rawCode)) {
+            return jsonResponse({ error: "Invalid coupon code format (3-30 alphanumeric, _ or -)." }, 400, request);
+          }
+          const existing = await getFirestoreDocument(`coupons/${rawCode}`, env);
+          if (existing && existing.exists) {
+            return jsonResponse({ error: `Coupon ${rawCode} already exists.` }, 409, request);
+          }
+          const nowIso = new Date().toISOString();
+          const fields = buildCouponFirestoreFields({ ...body, code: rawCode, createdAt: nowIso }, nowIso);
+          await helpers.createFirestoreDocumentIfAbsent(`coupons/${rawCode}`, fields, env);
+          const created = normalizeCouponDoc({ fields }, env);
+          return jsonResponse({ coupon: computeCouponAnalytics(created) }, 201, request);
+        }
+
+        if (path.startsWith("/api/admin/coupons/") && (request.method === "PATCH" || request.method === "PUT")) {
+          const codeParam = decodeURIComponent(path.slice("/api/admin/coupons/".length)).trim().toUpperCase();
+          if (!/^[A-Z0-9_-]{3,30}$/.test(codeParam)) {
+            return jsonResponse({ error: "Invalid coupon code." }, 400, request);
+          }
+          const body = await request.json().catch(() => ({}));
+          const existingDoc = await getFirestoreDocument(`coupons/${codeParam}`, env);
+          let currentCoupon = existingDoc?.exists ? normalizeCouponDoc(existingDoc, env) : null;
+          if (!currentCoupon && COUPONS[codeParam]) {
+            currentCoupon = { ...COUPONS[codeParam], isActive: COUPONS[codeParam].active !== false };
+          }
+          if (!currentCoupon) {
+            return jsonResponse({ error: "Coupon not found." }, 404, request);
+          }
+          const merged = {
+            ...currentCoupon,
+            ...body,
+            code: codeParam,
+            // Never allow overwriting authoritative counters via PATCH
+            successfulClaims: currentCoupon.successfulClaims || 0,
+            totalApplications: currentCoupon.totalApplications || 0,
+            totalPaymentAttempts: currentCoupon.totalPaymentAttempts || 0,
+            failedPayments: currentCoupon.failedPayments || 0,
+            abandonedCheckouts: currentCoupon.abandonedCheckouts || 0,
+            refundCount: currentCoupon.refundCount || 0,
+            totalRevenuePaise: currentCoupon.totalRevenuePaise || 0,
+            initialRevenuePaise: currentCoupon.initialRevenuePaise || 0,
+            renewalRevenuePaise: currentCoupon.renewalRevenuePaise || 0,
+            refundedRevenuePaise: currentCoupon.refundedRevenuePaise || 0
+          };
+          const nowIso = new Date().toISOString();
+          const fields = buildCouponFirestoreFields(merged, nowIso);
+          await setFirestoreDocument(`coupons/${codeParam}`, fields, env);
+          const updated = normalizeCouponDoc({ fields }, env);
+          return jsonResponse({ coupon: computeCouponAnalytics(updated) }, 200, request);
+        }
+
+        if (path === "/api/admin/redemptions" && request.method === "GET") {
+          const couponFilter = (url.searchParams.get("couponCode") || "").trim().toUpperCase();
+          const statusFilter = (url.searchParams.get("paymentStatus") || "").trim().toUpperCase();
+          const startDate = url.searchParams.get("startDate") ? new Date(url.searchParams.get("startDate")).getTime() : null;
+          const endDate = url.searchParams.get("endDate") ? new Date(url.searchParams.get("endDate")).getTime() : null;
+          const search = (url.searchParams.get("search") || "").trim().toLowerCase();
+          const format = (url.searchParams.get("format") || "json").toLowerCase();
+
+          const docs = await listFirestoreDocuments("coupon_redemptions", env, 5000);
+          let redemptions = docs.map(normalizeRedemptionDoc);
+
+          if (couponFilter) {
+            redemptions = redemptions.filter((r) => r.couponCode.toUpperCase() === couponFilter);
+          }
+          if (statusFilter) {
+            redemptions = redemptions.filter((r) => r.paymentStatus.toUpperCase() === statusFilter);
+          }
+          if (startDate && Number.isFinite(startDate)) {
+            redemptions = redemptions.filter((r) => r.appliedAt && new Date(r.appliedAt).getTime() >= startDate);
+          }
+          if (endDate && Number.isFinite(endDate)) {
+            redemptions = redemptions.filter((r) => r.appliedAt && new Date(r.appliedAt).getTime() <= endDate);
+          }
+          if (search) {
+            redemptions = redemptions.filter((r) =>
+              (r.userId || "").toLowerCase().includes(search) ||
+              (r.userEmail || "").toLowerCase().includes(search) ||
+              (r.couponCode || "").toLowerCase().includes(search) ||
+              (r.razorpayPaymentId || "").toLowerCase().includes(search) ||
+              (r.subscriptionId || "").toLowerCase().includes(search)
+            );
+          }
+
+          redemptions.sort((a, b) => new Date(b.appliedAt || 0).getTime() - new Date(a.appliedAt || 0).getTime());
+
+          if (format === "csv") {
+            const csv = redemptionsToCsv(redemptions);
+            return new Response(csv, {
+              status: 200,
+              headers: {
+                ...getCorsHeaders(request),
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": "attachment; filename=\"coupon_redemptions.csv\""
+              }
+            });
+          }
+
+          return jsonResponse({ redemptions, total: redemptions.length }, 200, request);
+        }
+
+        if (path === "/api/admin/analytics" && request.method === "GET") {
+          const coupons = await loadAllCoupons();
+          const overview = {
+            totalCoupons: coupons.length,
+            activeCoupons: coupons.filter((c) => c.isActive).length,
+            inactiveCoupons: coupons.filter((c) => !c.isActive).length,
+            totalApplications: coupons.reduce((s, c) => s + (c.totalApplications || 0), 0),
+            totalPaymentAttempts: coupons.reduce((s, c) => s + (c.totalPaymentAttempts || 0), 0),
+            totalSuccessfulClaims: coupons.reduce((s, c) => s + (c.successfulClaims || 0), 0),
+            netSuccessfulClaims: coupons.reduce((s, c) => s + (c.netSuccessfulClaims || 0), 0),
+            totalFailedPayments: coupons.reduce((s, c) => s + (c.failedPayments || 0), 0),
+            totalAbandonedCheckouts: coupons.reduce((s, c) => s + (c.abandonedCheckouts || 0), 0),
+            totalRefunds: coupons.reduce((s, c) => s + (c.refundCount || 0), 0),
+            totalRevenuePaise: coupons.reduce((s, c) => s + (c.totalRevenuePaise || 0), 0),
+            netRevenuePaise: coupons.reduce((s, c) => s + (c.netRevenuePaise || 0), 0)
+          };
+          return jsonResponse({ overview, coupons }, 200, request);
+        }
+
+        return jsonResponse({ error: "Admin endpoint not found" }, 404, request);
+      }
+
+      return jsonResponse({ error: "Not Found" }, 404, request);
       }
 
       // ---------------------------------------------------------------------
@@ -4990,6 +6874,87 @@ export default {
             }, 403, request);
           }
         } catch (_ignored) {}
+      }
+
+      // ---------------------------------------------------------------------
+      // Coupon Validation: POST /api/coupon/validate
+      // Rate Limit: 10 req / 60s per UID & 30 req / 3600s per IP
+      // ---------------------------------------------------------------------
+      if (path === "/api/coupon/validate") {
+        if (request.method !== "POST") {
+          return jsonResponse({ valid: false, error: "Method Not Allowed. Use POST." }, 405, request);
+        }
+
+        const rateCheck = await checkRateLimit(`uid_coupon_val_${uid}`, 10, 60000, { failClosed: true }, env);
+        if (!rateCheck.allowed) {
+          if (rateCheck.unavailable) {
+            return jsonResponse(
+              { valid: false, error: "Rate limit service temporarily unavailable. Please try again later.", code: "RATE_LIMITER_UNAVAILABLE" },
+              503,
+              request,
+              { "Retry-After": (rateCheck.retryAfterSec || 60).toString() }
+            );
+          }
+          return jsonResponse(
+            { valid: false, error: "Too many coupon validation attempts. Please try again later.", retryAfter: rateCheck.retryAfterSec },
+            429,
+            request,
+            { "Retry-After": rateCheck.retryAfterSec.toString() }
+          );
+        }
+
+        const ipRateCheck = await checkRateLimit(`ip_coupon_val_${clientIp}`, 30, 3600000, { failClosed: true }, env);
+        if (!ipRateCheck.allowed) {
+          if (ipRateCheck.unavailable) {
+            return jsonResponse(
+              { valid: false, error: "Rate limit service temporarily unavailable. Please try again later.", code: "RATE_LIMITER_UNAVAILABLE" },
+              503,
+              request,
+              { "Retry-After": (ipRateCheck.retryAfterSec || 60).toString() }
+            );
+          }
+          return jsonResponse(
+            { valid: false, error: "Too many coupon validation attempts from this IP. Please try again later.", retryAfter: ipRateCheck.retryAfterSec },
+            429,
+            request,
+            { "Retry-After": ipRateCheck.retryAfterSec.toString() }
+          );
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const rawCode = typeof (body.couponCode || body.coupon_code || body.code) === "string"
+          ? (body.couponCode || body.coupon_code || body.code).trim()
+          : "";
+
+        if (!rawCode) {
+          return jsonResponse({ valid: false, error: "Coupon code is required." }, 400, request);
+        }
+
+        const result = await validateCouponForUser(rawCode, uid, env);
+        if (!result.valid) {
+          return jsonResponse({
+            valid: false,
+            error: result.error || "Invalid coupon code.",
+            code: result.code || "INVALID_COUPON"
+          }, 200, request);
+        }
+
+        await recordCouponApplication(uid, null, result.coupon, env, getCouponFirestoreHelpers());
+
+        return jsonResponse({
+          valid: true,
+          couponCode: result.coupon.code,
+          discountPaise: result.coupon.discountPaise || 1000,
+          discountCycles: result.coupon.discountCycles || 3,
+          introductoryAmountPaise: result.coupon.introAmountPaise || PROMOTIONAL_DISCOUNTED_PLAN_AMOUNT_PAISE,
+          renewalAmountPaise: result.coupon.renewalAmountPaise || PROMOTIONAL_BASE_PLAN_AMOUNT_PAISE,
+          standardAmountPaise: result.coupon.standardAmountPaise || STANDARD_PLAN_AMOUNT_PAISE,
+          yearlyIntroAmountPaise: result.coupon.yearlyIntroAmountPaise || PROMOTIONAL_YEARLY_PLAN_AMOUNT_PAISE,
+          yearlyRenewalAmountPaise: result.coupon.yearlyRenewalAmountPaise || PROMOTIONAL_YEARLY_PLAN_AMOUNT_PAISE,
+          yearlyStandardAmountPaise: result.coupon.yearlyStandardAmountPaise || STANDARD_YEARLY_PLAN_AMOUNT_PAISE,
+          currency: EXPECTED_PLAN_CURRENCY,
+          message: "Coupon applied successfully! Unlocked ₹19/mo (then ₹29/mo) and ₹249/yr indefinitely."
+        }, 200, request);
       }
 
       // ---------------------------------------------------------------------
@@ -5451,7 +7416,7 @@ export default {
       }
 
       // ---------------------------------------------------------------------
-      // Endpoint 0: POST /api/ensure-subscription (Abuse-Resistant Free Trial)
+      // Endpoint 0: POST /api/ensure-subscription (Subscription Status Reconciliation)
       // Rate Limit: 10 req / 60s per UID
       // ---------------------------------------------------------------------
       if (path === "/api/ensure-subscription") {
@@ -5507,7 +7472,7 @@ export default {
         // 1. Stable Identity Verification: Must be authenticated via Google provider
         const googleSub = getGoogleSubjectIdFromToken(user);
         if (!googleSub) {
-          return jsonResponse({ error: "Free trial requires a verified Google account. Please sign in with Google." }, 403, request);
+          return jsonResponse({ error: "Subscription reconciliation requires a verified Google account. Please sign in with Google." }, 403, request);
         }
 
         // 2. Secret Verification: TRIAL_SECRET_KEY is mandatory
@@ -5625,160 +7590,232 @@ export default {
           }
         }
 
-        // 7. Handle already claimed trial (either on this account, on a recreated account, or in legacy registry)
+        // 7. Reconcile existing entitlements safely (NO new free trials minted)
+        const now = new Date();
+        const nowMs = now.getTime();
+
+        let trialEndMs = 0;
+        let claimedAtField = { timestampValue: now.toISOString() };
+        let trialAlreadyClaimed = false;
+        let isTrialActive = false;
+
         if (identityDoc.exists && identityDoc.fields) {
+          trialAlreadyClaimed = true;
           const rawTrialEnd = identityDoc.fields.trialEnd?.timestampValue || identityDoc.fields.trialEnd?.stringValue || identityDoc.fields.trialEnd;
-          const claimedAtField = identityDoc.fields.claimedAt || { timestampValue: new Date().toISOString() };
-          let trialEndMs = 0;
+          claimedAtField = identityDoc.fields.claimedAt || { timestampValue: now.toISOString() };
           if (typeof rawTrialEnd === "string") {
             trialEndMs = new Date(rawTrialEnd).getTime();
           } else if (typeof rawTrialEnd === "number") {
             trialEndMs = rawTrialEnd < 1e12 ? rawTrialEnd * 1000 : rawTrialEnd;
           }
+          isTrialActive = trialEndMs > 0 && nowMs < trialEndMs;
+        }
 
-          const now = new Date();
-          const nowMs = now.getTime();
-          const isTrialActive = trialEndMs > 0 && nowMs < trialEndMs;
-          const correctTrialStatus = isTrialActive ? "TRIAL" : "EXPIRED";
+        let currentStatus = "NONE";
+        let isPremium = false;
+        let gatewayCheckFailed = false;
+        let currentPeriodStartMs = 0;
+        let currentPeriodEndMs = 0;
+        let activeSubId = null;
 
+        if (!existingFields || !existingFields.exists) {
+          // Document does not exist in Firestore:
+          // A) Check if user has an existing active paid subscription in subscription_map (fresh install / account recreation)
           let restoredPaidSub = false;
-          let currentStatus = "NONE";
-          let isPremium = false;
-          let gatewayCheckFailed = false;
-          let currentPeriodStartMs = 0;
-          let currentPeriodEndMs = 0;
-          let activeSubId = null;
-
-          if (!existingFields || !existingFields.exists) {
-            // Check if user has an existing paid subscription in subscription_map before reverting to trial
-            try {
-              const mappedSubs = await findSubscriptionsByUid(uid, env);
-              if (mappedSubs && mappedSubs.length > 0) {
-                for (const candidateSubId of mappedSubs) {
-                  const subEntity = await fetchAndVerifyRazorpaySubscription(candidateSubId, uid, env);
-                  if (subEntity && subEntity.status === "active") {
-                    const actRes = await reconcileSubscriptionActivation(uid, subEntity, env);
-                    if (actRes && actRes.success) {
-                      restoredPaidSub = true;
-                      isPremium = true;
-                      currentStatus = "ACTIVE";
-                      break;
-                    }
+          try {
+            const mappedSubs = await findSubscriptionsByUid(uid, env);
+            if (mappedSubs && mappedSubs.length > 0) {
+              for (const candidateSubId of mappedSubs) {
+                const subEntity = await fetchAndVerifyRazorpaySubscription(candidateSubId, uid, env);
+                if (subEntity && subEntity.status === "active") {
+                  const actRes = await reconcileSubscriptionActivation(uid, subEntity, env);
+                  if (actRes && actRes.success) {
+                    restoredPaidSub = true;
+                    isPremium = true;
+                    currentStatus = "ACTIVE";
+                    currentPeriodStartMs = actRes.currentPeriodStart || 0;
+                    currentPeriodEndMs = actRes.currentPeriodEnd || 0;
+                    activeSubId = candidateSubId;
+                    break;
                   }
                 }
               }
-            } catch (checkErr) {
-              console.warn("Non-fatal: error checking subscription_map on ensure-subscription:", checkErr?.name || "Error");
             }
+          } catch (checkErr) {
+            console.warn("Non-fatal: error checking subscription_map on ensure-subscription:", checkErr?.name || "Error");
+          }
 
-            if (!restoredPaidSub) {
-              // Recreated account after deletion or fresh install missing status doc:
-              // Restore document preserving original trial duration (never grant a fresh 7 days)
+          if (!restoredPaidSub) {
+            if (trialAlreadyClaimed) {
+              // B) User previously claimed a legacy trial: restore document preserving original trial duration (never grant a fresh 7 days)
+              const correctTrialStatus = isTrialActive ? "TRIAL" : "EXPIRED";
+              currentStatus = correctTrialStatus;
+              isPremium = false;
               const restoredFields = {
                 subscriptionStatus: { stringValue: correctTrialStatus },
                 trialStart: claimedAtField,
                 trialEnd: { timestampValue: new Date(trialEndMs).toISOString() },
                 trialStartDate: claimedAtField,
                 trialEndDate: { timestampValue: new Date(trialEndMs).toISOString() },
+                trialConsumed: { booleanValue: true },
                 updatedAt: { timestampValue: now.toISOString() },
                 premium: { booleanValue: false }
               };
               await updateFirestoreSubscription(uid, restoredFields, env);
+              recordTrialRegistry(uid, new Date(trialEndMs).toISOString(), env).catch(() => {});
+            } else {
+              // C) Brand new user with no existing subscription and no legacy trial:
+              // Must receive subscriptionStatus: "NONE".
+              // NEVER create trial_identities! NEVER grant free 7-day trial!
+              currentStatus = "NONE";
+              isPremium = false;
+              isTrialActive = false;
+              trialAlreadyClaimed = false;
+
+              const initialFields = {
+                subscriptionStatus: { stringValue: "NONE" },
+                premium: { booleanValue: false },
+                trialActive: { booleanValue: false },
+                updatedAt: { timestampValue: now.toISOString() }
+              };
+              try {
+                await updateFirestoreSubscription(uid, initialFields, env);
+              } catch (subWriteErr) {
+                console.error("Failed to persist subscription status initialization:", subWriteErr?.name || "Error");
+                return jsonResponse({ error: "Failed to initialize subscription status. Please retry." }, 500, request);
+              }
             }
-          } else {
-            currentStatus = existingFields.subscriptionStatus?.stringValue || existingFields.status?.stringValue || "NONE";
+          }
+        } else {
+          // Existing subscription document exists on user record
+          currentStatus = existingFields.fields?.subscriptionStatus?.stringValue || existingFields.fields?.status?.stringValue || "NONE";
+          currentPeriodStartMs = extractFieldTimestampMs(existingFields.fields?.currentPeriodStart || existingFields.fields?.currentPeriodStartDate);
+          currentPeriodEndMs = extractFieldTimestampMs(existingFields.fields?.currentPeriodEnd || existingFields.fields?.currentPeriodEndDate);
+          activeSubId = existingFields.fields?.subscriptionId?.stringValue || null;
+          const cancelAtPeriodEnd = existingFields.fields?.cancelAtPeriodEnd?.booleanValue === true;
 
-            currentPeriodStartMs = extractFieldTimestampMs(existingFields.currentPeriodStart || existingFields.currentPeriodStartDate);
-            currentPeriodEndMs = extractFieldTimestampMs(existingFields.currentPeriodEnd || existingFields.currentPeriodEndDate);
-            activeSubId = existingFields.subscriptionId?.stringValue || null;
+          // If doc has trialEnd and trialEndMs wasn't set from identityDoc:
+          if (trialEndMs === 0) {
+            const docTrialEnd = extractFieldTimestampMs(existingFields.fields?.trialEnd || existingFields.fields?.trialEndDate);
+            if (docTrialEnd > 0) {
+              trialEndMs = docTrialEnd;
+              trialAlreadyClaimed = true;
+              isTrialActive = trialEndMs > 0 && nowMs < trialEndMs;
+              claimedAtField = existingFields.fields?.trialStart || existingFields.fields?.trialStartDate || { timestampValue: now.toISOString() };
+            }
+          }
 
-            const isPaidPeriodExpired = currentPeriodEndMs > 0 && nowMs >= currentPeriodEndMs;
+          const isDisputed = existingFields.fields?.disputeHold?.booleanValue === true;
+          const hasAuthoritativePaymentEvidence =
+            !isDisputed &&
+            ((activeSubId && activeSubId.startsWith("sub_")) ||
+             (existingFields.fields?.latestPaymentId?.stringValue && existingFields.fields?.latestPaymentId?.stringValue.startsWith("pay_")));
 
-            if (isPaidPeriodExpired && currentStatus === "ACTIVE") {
-              let renewed = false;
-              const subId = existingFields.subscriptionId?.stringValue;
-              if (subId && subId.startsWith("sub_")) {
-                try {
-                  const subEntity = await fetchAndVerifyRazorpaySubscription(subId, uid, env);
-                  if (subEntity && subEntity.status === "active") {
-                    const rzpEndMs = typeof subEntity.current_end === "number"
-                      ? (subEntity.current_end < 1e12 ? subEntity.current_end * 1000 : subEntity.current_end)
-                      : 0;
-                    if (rzpEndMs > nowMs) {
-                      const actRes = await reconcileSubscriptionActivation(uid, subEntity, env);
-                      if (actRes && actRes.success) {
-                        renewed = true;
-                        currentStatus = "ACTIVE";
-                        isPremium = true;
-                        currentPeriodEndMs = actRes.currentPeriodEnd || rzpEndMs;
-                        currentPeriodStartMs = actRes.currentPeriodStart || currentPeriodStartMs;
-                        activeSubId = subId;
-                      }
+          const isStatusEligibleForPaid =
+            !isDisputed &&
+            ((currentStatus === "ACTIVE" && hasAuthoritativePaymentEvidence) ||
+             (currentStatus === "CANCELLED" && cancelAtPeriodEnd && hasAuthoritativePaymentEvidence));
+
+          const isPaidPeriodExpired = currentPeriodEndMs > 0 && nowMs >= currentPeriodEndMs;
+          const isPaidActive = isStatusEligibleForPaid && currentPeriodEndMs > 0 && nowMs < currentPeriodEndMs;
+
+          if (isDisputed) {
+            isPremium = false;
+          } else if (isPaidActive) {
+            // Unexpired paid subscription period with authoritative status and payment evidence
+            if (currentStatus === "CANCELLED" || cancelAtPeriodEnd) {
+              currentStatus = "CANCELLED";
+              isPremium = true;
+            } else {
+              currentStatus = "ACTIVE";
+              isPremium = true;
+            }
+          } else if (isPaidPeriodExpired && (currentStatus === "ACTIVE" || currentStatus === "CANCELLED")) {
+            // Paid period expired: check Razorpay for renewal
+            let renewed = false;
+            if (activeSubId && activeSubId.startsWith("sub_")) {
+              try {
+                const subEntity = await fetchAndVerifyRazorpaySubscription(activeSubId, uid, env);
+                if (subEntity && subEntity.status === "active") {
+                  const rzpEndMs = typeof subEntity.current_end === "number"
+                    ? (subEntity.current_end < 1e12 ? subEntity.current_end * 1000 : subEntity.current_end)
+                    : 0;
+                  if (rzpEndMs > nowMs) {
+                    const actRes = await reconcileSubscriptionActivation(uid, subEntity, env);
+                    if (actRes && actRes.success) {
+                      renewed = true;
+                      currentStatus = "ACTIVE";
+                      isPremium = true;
+                      currentPeriodEndMs = actRes.currentPeriodEnd || rzpEndMs;
+                      currentPeriodStartMs = actRes.currentPeriodStart || currentPeriodStartMs;
+                      activeSubId = subEntity.id;
                     }
                   }
-                } catch (checkErr) {
-                  gatewayCheckFailed = true;
-                  console.warn("Non-fatal: error checking Razorpay renewal on ensure-subscription:", checkErr?.name || "Error");
                 }
+              } catch (checkErr) {
+                gatewayCheckFailed = true;
+                console.warn("Non-fatal: error checking Razorpay renewal on ensure-subscription:", checkErr?.name || "Error");
               }
+            }
 
-              if (!renewed && !gatewayCheckFailed) {
-                currentStatus = "EXPIRED";
-                isPremium = false;
-                const expireFields = {
-                  subscriptionStatus: { stringValue: "EXPIRED" },
-                  premium: { booleanValue: false },
-                  updatedAt: { timestampValue: now.toISOString() }
-                };
-                let updateTargetTime = existingFields.updateTime;
-                let attempts = 0;
-                const maxAttempts = 2;
-                while (attempts < maxAttempts) {
-                  attempts++;
-                  try {
-                    await updateFirestoreSubscription(uid, expireFields, env, updateTargetTime);
-                    currentStatus = "EXPIRED";
-                    isPremium = false;
-                    break;
-                  } catch (updateErr) {
-                    if (updateErr?.status === 412 || updateErr?.name === "PreconditionFailed") {
-                      console.warn(`Precondition failed during expiration reconciliation (attempt ${attempts}); fetching latest committed document:`, updateErr?.status || updateErr?.name);
-                      const refreshed = await getFirestoreSubscription(uid, env);
-                      if (refreshed && refreshed.exists) {
-                        currentStatus = refreshed.subscriptionStatus?.stringValue || refreshed.status?.stringValue || "NONE";
-                        const refEndMs = extractFieldTimestampMs(refreshed.currentPeriodEnd || refreshed.currentPeriodEndDate);
-                        const refPaidActive = refEndMs > nowMs;
-                        if (refPaidActive && (refreshed.premium?.booleanValue === true || currentStatus === "ACTIVE")) {
-                          isPremium = true;
-                          currentStatus = "ACTIVE";
-                          currentPeriodEndMs = refEndMs;
-                          currentPeriodStartMs = extractFieldTimestampMs(refreshed.currentPeriodStart || refreshed.currentPeriodStartDate);
-                          activeSubId = refreshed.subscriptionId?.stringValue || null;
-                          break;
-                        } else {
-                          updateTargetTime = refreshed.updateTime;
-                          currentStatus = "EXPIRED";
-                          isPremium = false;
-                        }
-                      } else {
+            if (!renewed && !gatewayCheckFailed) {
+              currentStatus = "EXPIRED";
+              isPremium = false;
+              const expireFields = {
+                subscriptionStatus: { stringValue: "EXPIRED" },
+                premium: { booleanValue: false },
+                updatedAt: { timestampValue: now.toISOString() }
+              };
+              let updateTargetTime = existingFields.updateTime;
+              let attempts = 0;
+              const maxAttempts = 2;
+              while (attempts < maxAttempts) {
+                attempts++;
+                try {
+                  await updateFirestoreSubscription(uid, expireFields, env, updateTargetTime);
+                  currentStatus = "EXPIRED";
+                  isPremium = false;
+                  break;
+                } catch (updateErr) {
+                  if (updateErr?.status === 412 || updateErr?.name === "PreconditionFailed") {
+                    console.warn(`Precondition failed during expiration reconciliation (attempt ${attempts}); fetching latest committed document:`, updateErr?.status || updateErr?.name);
+                    const refreshed = await getFirestoreSubscription(uid, env);
+                    if (refreshed && refreshed.exists) {
+                      currentStatus = refreshed.fields?.subscriptionStatus?.stringValue || refreshed.fields?.status?.stringValue || "NONE";
+                      const refEndMs = extractFieldTimestampMs(refreshed.fields?.currentPeriodEnd || refreshed.fields?.currentPeriodEndDate);
+                      const refPaidActive = refEndMs > nowMs;
+                      if (refPaidActive && (refreshed.fields?.premium?.booleanValue === true || currentStatus === "ACTIVE")) {
+                        isPremium = true;
+                        currentStatus = "ACTIVE";
+                        currentPeriodEndMs = refEndMs;
+                        currentPeriodStartMs = extractFieldTimestampMs(refreshed.fields?.currentPeriodStart || refreshed.fields?.currentPeriodStartDate);
+                        activeSubId = refreshed.fields?.subscriptionId?.stringValue || null;
                         break;
+                      } else {
+                        updateTargetTime = refreshed.updateTime;
+                        currentStatus = "EXPIRED";
+                        isPremium = false;
                       }
                     } else {
-                      console.warn("Non-fatal error updating expiration in Firestore:", updateErr?.status || updateErr?.name);
                       break;
                     }
+                  } else {
+                    console.warn("Non-fatal error updating expiration in Firestore:", updateErr?.status || updateErr?.name);
+                    break;
                   }
                 }
-              } else if (gatewayCheckFailed) {
-                isPremium = false;
-                currentStatus = "EXPIRED";
               }
-            } else {
-              isPremium = !isPaidPeriodExpired && (existingFields.premium?.booleanValue === true || currentStatus === "ACTIVE");
+            } else if (gatewayCheckFailed) {
+              // Fail safe without mutating Firestore to EXPIRED
+              isPremium = false;
             }
-
-            if (!isPremium && !gatewayCheckFailed) {
-              if (isTrialActive && currentStatus !== "TRIAL") {
+          } else {
+            // No active paid subscription
+            if (isTrialActive) {
+              // Legacy trial is still active
+              currentStatus = "TRIAL";
+              isPremium = false;
+              if (existingFields.fields?.subscriptionStatus?.stringValue !== "TRIAL") {
                 const reconcileFields = {
                   subscriptionStatus: { stringValue: "TRIAL" },
                   trialStart: claimedAtField,
@@ -5789,121 +7826,48 @@ export default {
                   premium: { booleanValue: false }
                 };
                 await updateFirestoreSubscription(uid, reconcileFields, env);
-              } else if (!isTrialActive && currentStatus === "TRIAL") {
+              }
+            } else if (trialAlreadyClaimed && !isTrialActive) {
+              // Legacy trial was claimed and has expired
+              currentStatus = "EXPIRED";
+              isPremium = false;
+              if (existingFields.fields?.subscriptionStatus?.stringValue === "TRIAL") {
                 const expireFields = {
                   subscriptionStatus: { stringValue: "EXPIRED" },
-                  updatedAt: { timestampValue: now.toISOString() }
+                  updatedAt: { timestampValue: now.toISOString() },
+                  premium: { booleanValue: false }
                 };
                 await updateFirestoreSubscription(uid, expireFields, env);
               }
+            } else {
+              isPremium = false;
             }
           }
 
-          // Ensure legacy registry is also synchronized
-          recordTrialRegistry(uid, new Date(trialEndMs).toISOString(), env).catch(() => {});
-
-          const finalStatus = isPremium ? currentStatus : correctTrialStatus;
-          return jsonResponse({
-            message: isPremium ? "Active premium subscription" : (isTrialActive ? "Trial active" : "Trial already claimed for this account"),
-            trialAlreadyClaimed: true,
-            trialActive: isTrialActive,
-            subscriptionStatus: finalStatus,
-            premium: isPremium,
-            trialEnd: trialEndMs,
-            subscriptionId: isPremium ? activeSubId : null,
-            currentPeriodStart: isPremium && currentPeriodStartMs > 0 ? new Date(currentPeriodStartMs).toISOString() : null,
-            currentPeriodEnd: isPremium && currentPeriodEndMs > 0 ? new Date(currentPeriodEndMs).toISOString() : null
-          }, 200, request);
-        }
-
-        // 8. Brand new eligible user: Atomically reserve trial_identities FIRST
-        const now = new Date();
-        const trialEnd = new Date(now.getTime() + (7 * 24 * 60 * 60 * 1000));
-        const nowIso = now.toISOString();
-        const trialEndIso = trialEnd.toISOString();
-
-        const reserveFields = {
-          claimedAt: { timestampValue: nowIso },
-          trialEnd: { timestampValue: trialEndIso }
-        };
-
-        let reserveResult;
-        try {
-          reserveResult = await reserveTrialIdentityAtomic(identityKey, reserveFields, env);
-        } catch (reserveErr) {
-          console.error("Failed to reserve trial identity atomic:", reserveErr?.name || "Error");
-          return jsonResponse({ error: "Trial initialization unavailable. Please try again." }, 503, request);
-        }
-
-        if (!reserveResult.created) {
-          // Race lost: another concurrent request created the document first.
-          // Re-fetch the newly created identity record and reconcile
-          const winnerDoc = await getTrialIdentityRecord(identityKey, env);
-          if (winnerDoc.error || !winnerDoc.exists) {
-            return jsonResponse({ error: "Trial verification unavailable. Please try again." }, 503, request);
+          if (trialAlreadyClaimed && trialEndMs > 0) {
+            recordTrialRegistry(uid, new Date(trialEndMs).toISOString(), env).catch(() => {});
           }
-
-          const rawTrialEnd = winnerDoc.fields?.trialEnd?.timestampValue || winnerDoc.fields?.trialEnd?.stringValue || winnerDoc.fields?.trialEnd;
-          let trialEndMs = 0;
-          if (typeof rawTrialEnd === "string") {
-            trialEndMs = new Date(rawTrialEnd).getTime();
-          } else if (typeof rawTrialEnd === "number") {
-            trialEndMs = rawTrialEnd < 1e12 ? rawTrialEnd * 1000 : rawTrialEnd;
-          }
-
-          const isTrialActive = trialEndMs > 0 && Date.now() < trialEndMs;
-          const correctTrialStatus = isTrialActive ? "TRIAL" : "EXPIRED";
-
-          const restoredFields = {
-            subscriptionStatus: { stringValue: correctTrialStatus },
-            trialStart: winnerDoc.fields?.claimedAt || { timestampValue: nowIso },
-            trialEnd: { timestampValue: new Date(trialEndMs).toISOString() },
-            trialStartDate: winnerDoc.fields?.claimedAt || { timestampValue: nowIso },
-            trialEndDate: { timestampValue: new Date(trialEndMs).toISOString() },
-            updatedAt: { timestampValue: nowIso },
-            premium: { booleanValue: false }
-          };
-          await updateFirestoreSubscription(uid, restoredFields, env);
-          recordTrialRegistry(uid, new Date(trialEndMs).toISOString(), env).catch(() => {});
-
-          return jsonResponse({
-            message: isTrialActive ? "Trial active" : "Trial already claimed for this account",
-            trialAlreadyClaimed: true,
-            trialActive: isTrialActive,
-            subscriptionStatus: correctTrialStatus,
-            trialEnd: trialEndMs
-          }, 200, request);
         }
 
-        // 9. Atomic reservation succeeded: Write users/{uid}/subscription/status
-        const subFields = {
-          subscriptionStatus: { stringValue: "TRIAL" },
-          trialStart: { timestampValue: nowIso },
-          trialEnd: { timestampValue: trialEndIso },
-          trialStartDate: { timestampValue: nowIso },
-          trialEndDate: { timestampValue: trialEndIso },
-          updatedAt: { timestampValue: nowIso },
-          premium: { booleanValue: false }
-        };
-
-        try {
-          await updateFirestoreSubscription(uid, subFields, env);
-        } catch (subWriteErr) {
-          console.error("Failed to persist subscription status after trial reservation:", subWriteErr?.name || "Error");
-          return jsonResponse({ error: "Failed to persist subscription status. Please retry." }, 500, request);
-        }
-
-        // Record legacy trial_registry entry asynchronously
-        recordTrialRegistry(uid, trialEndIso, env).catch(e => {
-          console.warn("Non-fatal: Failed writing legacy trial registry:", e?.name || "Error");
-        });
+        const message = isPremium
+          ? "Active premium subscription"
+          : (isTrialActive
+              ? "Trial active"
+              : (trialAlreadyClaimed
+                  ? "Trial already claimed for this account"
+                  : (currentStatus === "NONE" ? "No active subscription" : "Subscription expired")));
 
         return jsonResponse({
-          message: "Trial initialized",
-          trialEnd: trialEnd.getTime(),
-          subscriptionStatus: "TRIAL",
-          trialActive: true
-        }, 201, request);
+          message,
+          trialAlreadyClaimed,
+          trialActive: isTrialActive,
+          subscriptionStatus: currentStatus,
+          premium: isPremium,
+          trialEnd: (isTrialActive || trialAlreadyClaimed) && trialEndMs > 0 ? trialEndMs : null,
+          subscriptionId: isPremium ? activeSubId : null,
+          currentPeriodStart: isPremium && currentPeriodStartMs > 0 ? new Date(currentPeriodStartMs).toISOString() : null,
+          currentPeriodEnd: isPremium && currentPeriodEndMs > 0 ? new Date(currentPeriodEndMs).toISOString() : null
+        }, 200, request);
       }
 
       // ---------------------------------------------------------------------
@@ -6005,38 +7969,37 @@ export default {
         let accessMode = null;
         let expiresAtMs = 0;
 
-        const isPaidActive = status !== "HALTED" && currentPeriodEndMs > 0 && nowMs < currentPeriodEndMs;
+        const cancelAtPeriodEnd = subFields.cancelAtPeriodEnd?.booleanValue === true;
+        const isDisputed = subFields.disputeHold?.booleanValue === true;
+        const hasAuthoritativePaymentEvidence =
+          !isDisputed &&
+          ((subscriptionId && subscriptionId.startsWith("sub_")) ||
+           (subFields.latestPaymentId?.stringValue && subFields.latestPaymentId?.stringValue.startsWith("pay_")));
 
-        // Trial is active if paid is not active and trialEnd is in the future.
-        const isTrialActive = !isPaidActive && status !== "HALTED" && trialEndMs > 0 && nowMs < trialEndMs;
+        const isStatusEligibleForPaid =
+          !isDisputed &&
+          ((status === "ACTIVE" && hasAuthoritativePaymentEvidence) ||
+           (status === "CANCELLED" && cancelAtPeriodEnd && hasAuthoritativePaymentEvidence));
+
+        const isPaidActive = isStatusEligibleForPaid && currentPeriodEndMs > 0 && nowMs < currentPeriodEndMs;
+
+        // Legacy trial is active only when status is TRIAL, paid is not active, and trialEnd is in the future.
+        const isTrialActive = !isDisputed && !isPaidActive && status === "TRIAL" && trialEndMs > 0 && nowMs < trialEndMs;
+
+        if (isDisputed) {
+          return jsonResponse({
+            error: "Subscription is temporarily suspended pending dispute resolution.",
+            status: "DISPUTED",
+            accessMode: null
+          }, 403, request);
+        }
 
         if (isPaidActive) {
           accessMode = "ACTIVE";
           expiresAtMs = currentPeriodEndMs;
-          if (status !== "ACTIVE" && status !== "CANCELLED") {
-            try {
-              await updateFirestoreSubscription(uid, {
-                subscriptionStatus: { stringValue: "ACTIVE" },
-                updatedAt: { timestampValue: new Date().toISOString() }
-              }, env);
-            } catch (reconcileErr) {
-              console.warn("Non-fatal: Failed to auto-reconcile paid subscription status during lease issuance:", reconcileErr?.name || "Error");
-            }
-          }
         } else if (isTrialActive) {
           accessMode = "TRIAL";
           expiresAtMs = trialEndMs;
-          // If status was stored as EXPIRED or NONE, auto-reconcile Firestore to TRIAL
-          if (status !== "TRIAL") {
-            try {
-              await updateFirestoreSubscription(uid, {
-                subscriptionStatus: { stringValue: "TRIAL" },
-                updatedAt: { timestampValue: new Date().toISOString() }
-              }, env);
-            } catch (reconcileErr) {
-              console.warn("Non-fatal: Failed to auto-reconcile subscription status during lease issuance:", reconcileErr?.name || "Error");
-            }
-          }
         } else {
           return jsonResponse({
             error: "Subscription is not active or has expired.",
@@ -6125,19 +8088,6 @@ export default {
           return jsonResponse({ error: `Account status is ${accountStatus}. Subscriptions cannot be created.` }, 403, request);
         }
 
-        const body = await request.json().catch(() => ({}));
-        const reqPlanId = body.planId;
-        const planValidation = validateRazorpayPlanId(env);
-        if (!planValidation.valid) {
-          console.error("Razorpay plan validation failed:", planValidation.error);
-          return jsonResponse({ error: planValidation.error }, 500, request);
-        }
-        const configuredPlanId = planValidation.planId;
-
-        if (reqPlanId && reqPlanId !== configuredPlanId && reqPlanId !== "plan_monthly") {
-          return jsonResponse({ error: "Invalid planId requested." }, 400, request);
-        }
-
         // 1. Guard against duplicate recurring mandates for already-active or in-progress accounts
         const existingSub = await getFirestoreSubscription(uid, env);
         if (existingSub?.error) {
@@ -6184,16 +8134,95 @@ export default {
         const keyId = credValidation.keyId;
         const keySecret = credValidation.keySecret;
 
-        // 2. Distributed atomic reservation & lock coordination across Worker isolates
+        const body = await request.json().catch(() => ({}));
+        const reqPlanId = body.planId;
+        // 2. Validate coupon if provided
+        const rawCouponCode = typeof (body.couponCode || body.coupon_code || body.code) === "string"
+          ? (body.couponCode || body.coupon_code || body.code).trim()
+          : "";
+        let appliedCoupon = null;
+
+        if (rawCouponCode) {
+          const couponValidation = await validateCouponForUser(rawCouponCode, uid, env);
+          if (!couponValidation.valid) {
+            return jsonResponse({
+              error: couponValidation.error || "Invalid coupon code.",
+              code: couponValidation.code || "INVALID_COUPON"
+            }, 400, request);
+          }
+          appliedCoupon = couponValidation.coupon;
+        }
+
+        const isPromotional = !!appliedCoupon;
+        const isYearly = typeof reqPlanId === "string" && (reqPlanId.includes("year") || reqPlanId === "plan_yearly");
+        const planValidation = validateRazorpayPlanId(env, isPromotional, isYearly);
+        if (!planValidation.valid) {
+          console.error("Razorpay plan validation failed:", planValidation.error);
+          return jsonResponse({ error: planValidation.error }, 500, request);
+        }
+        const configuredPlanId = planValidation.planId;
+
+        if (reqPlanId && reqPlanId !== configuredPlanId && reqPlanId !== "plan_monthly" && reqPlanId !== "plan_yearly") {
+          return jsonResponse({ error: "Invalid planId requested." }, 400, request);
+        }
+
+        // Check permanent trial consumption across trial_registry, identity registry, and subscription doc
+        const trialRegistryDoc = await getTrialRegistry(uid, env).catch(() => null);
+        const hasTrialInRegistry = trialRegistryDoc && trialRegistryDoc.exists && (
+          trialRegistryDoc.trialConsumed?.booleanValue === true ||
+          trialRegistryDoc.fields?.trialConsumed?.booleanValue === true ||
+          trialRegistryDoc.fields?.claimedAt?.timestampValue ||
+          trialRegistryDoc.fields?.trialEnd?.timestampValue
+        );
+
+        const hasTrialInSubDoc = existingSub && existingSub.exists && (
+          existingSub.trialConsumed?.booleanValue === true ||
+          existingSub.isIntroductoryAccess?.booleanValue === true ||
+          existingSub.trialEnd?.timestampValue ||
+          existingSub.trialEndDate?.timestampValue ||
+          existingSub.trialStart?.timestampValue ||
+          existingSub.trialStartDate?.timestampValue ||
+          existingSub.subscriptionStatus?.stringValue === "ACTIVE" ||
+          existingSub.subscriptionStatus?.stringValue === "CANCELLED" ||
+          existingSub.subscriptionStatus?.stringValue === "EXPIRED" ||
+          existingSub.subscriptionStatus?.stringValue === "HALTED"
+        );
+
+        let hasStableIdentityTrial = false;
+        const googleSub = getGoogleSubjectIdFromToken(user);
+        if (googleSub && env.TRIAL_SECRET_KEY) {
+          try {
+            const identityKey = await computeTrialIdentityHash(googleSub, env.TRIAL_SECRET_KEY.trim());
+            const identityDoc = await getTrialIdentityRecord(identityKey, env);
+            if (identityDoc && identityDoc.exists) {
+              hasStableIdentityTrial = true;
+            }
+          } catch (e) {
+            // Non-fatal
+          }
+        }
+
+        const hasConsumedTrial = !!(hasTrialInRegistry || hasTrialInSubDoc || hasStableIdentityTrial);
+        const isIntroductory = !hasConsumedTrial;
+        const targetAmount = hasConsumedTrial
+          ? (isYearly
+              ? (appliedCoupon ? PROMOTIONAL_YEARLY_PLAN_AMOUNT_PAISE : STANDARD_YEARLY_PLAN_AMOUNT_PAISE)
+              : (appliedCoupon ? PROMOTIONAL_DISCOUNTED_PLAN_AMOUNT_PAISE : STANDARD_PLAN_AMOUNT_PAISE))
+          : INTRODUCTORY_TRIAL_AMOUNT_PAISE;
+
+        // 3. Distributed atomic reservation & lock coordination across Worker isolates
         const nowMs = Date.now();
-        const lockResult = await claimSubscriptionCreationLockAtomic(uid, nowMs, env);
+        const lockResult = await claimSubscriptionCreationLockAtomic(uid, nowMs, env, appliedCoupon?.code || null);
         if (!lockResult.claimed) {
           if (lockResult.canReuse && lockResult.subscriptionId) {
             return jsonResponse({
               subscriptionId: lockResult.subscriptionId,
               keyId: keyId,
-              amount: 7900,
-              currency: "INR"
+              amount: targetAmount,
+              currency: EXPECTED_PLAN_CURRENCY,
+              isIntroductory: isIntroductory,
+              couponApplied: !!lockResult.couponCode,
+              couponCode: lockResult.couponCode || null
             }, 200, request);
           }
           return jsonResponse({
@@ -6205,22 +8234,46 @@ export default {
         const authHeaderValue = "Basic " + btoa(`${keyId}:${keySecret}`);
         let rzpRes;
         try {
+          const subscriptionPayload = {
+            plan_id: configuredPlanId,
+            total_count: isYearly ? 10 : 120, // 10 annual cycles (10 years) or 120 monthly cycles (10 years)
+            quantity: 1,
+            customer_notify: 1,
+            notes: {
+              firebase_uid: uid,
+              plan_id: configuredPlanId,
+              plan_type: isYearly ? "yearly" : "monthly",
+              ...(appliedCoupon ? { coupon_code: appliedCoupon.code } : {})
+            }
+          };
+
+          if (!hasConsumedTrial) {
+            const sevenDaysSec = Math.floor(nowMs / 1000) + (7 * 24 * 60 * 60);
+            subscriptionPayload.start_at = sevenDaysSec; // 7-day introductory trial before recurring cycles begin
+            subscriptionPayload.addons = [
+              {
+                item: {
+                  name: "7-Day Introductory Trial",
+                  amount: INTRODUCTORY_TRIAL_AMOUNT_PAISE, // ₹2 (200 paise) upfront authorization
+                  currency: EXPECTED_PLAN_CURRENCY
+                }
+              }
+            ];
+          }
+
+          // If Razorpay offer ID is configured for this promotional coupon, attach it (monthly only; yearly uses a dedicated ₹249 plan without offer)
+          const offerId = appliedCoupon?.offerId || env.RAZORPAY_COUPON_OFFER_ID;
+          if (offerId && appliedCoupon && !isYearly) {
+            subscriptionPayload.offer_id = offerId;
+          }
+
           rzpRes = await fetch("https://api.razorpay.com/v1/subscriptions", {
             method: "POST",
             headers: {
               "Authorization": authHeaderValue,
               "Content-Type": "application/json"
             },
-            body: JSON.stringify({
-              plan_id: configuredPlanId,
-              total_count: 120, // 120 monthly cycles (10 years recurring)
-              quantity: 1,
-              customer_notify: 1,
-              notes: {
-                firebase_uid: uid,
-                plan_id: configuredPlanId
-              }
-            })
+            body: JSON.stringify(subscriptionPayload)
           });
         } catch (fetchErr) {
           console.warn("Network error during Razorpay subscription creation:", fetchErr?.name || "Error");
@@ -6239,7 +8292,27 @@ export default {
                                 rzpRes.status === 422 ? "UNPROCESSABLE_ENTITY" :
                                 rzpRes.status === 429 ? "RATE_LIMITED" :
                                 rzpRes.status >= 500 ? "GATEWAY_ERROR" : "GATEWAY_REJECTED";
-          console.error(`Razorpay subscription creation failed: HTTP ${rzpRes.status} (${errorCategory})`);
+          let safeDiag = "";
+          try {
+            const errText = await rzpRes.text();
+            if (errText) {
+              const errJson = JSON.parse(errText);
+              const errObj = errJson?.error;
+              if (errObj) {
+                const rawDesc = typeof errObj.description === "string" ? errObj.description : "";
+                const sanitizedDesc = rawDesc
+                  .replace(/\+?\d[\d\s-]{7,}\d/g, "[REDACTED_PHONE]")
+                  .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
+                  .replace(/\b(cust|pay|sub|order)_[A-Za-z0-9]+\b/g, "$1_[REDACTED]")
+                  .slice(0, 200);
+                const safeField = typeof errObj.field === "string" ? errObj.field.slice(0, 64) : "none";
+                safeDiag = ` field=${safeField} desc=${sanitizedDesc}`;
+              }
+            }
+          } catch (_) {
+            // Ignore response body parse failures
+          }
+          console.error(`Razorpay subscription creation failed: HTTP ${rzpRes.status} (${errorCategory})${safeDiag}`);
           return jsonResponse({ error: "Razorpay subscription creation failed" }, 500, request);
         }
 
@@ -6249,21 +8322,29 @@ export default {
         // If Firestore mapping or lock write encounters transient or permanent errors,
         // we do NOT discard or re-create the subscription at Razorpay; we log and return the valid ID.
         // Webhook processing and /api/verify-subscription resolve and backfill ownership from notes.
-        const mapResult = await recordSubscriptionUidMap(subData.id, uid, configuredPlanId, env);
+        const mapResult = await recordSubscriptionUidMap(subData.id, uid, configuredPlanId, env, appliedCoupon?.code || null);
         if (!mapResult?.success) {
           console.warn("Non-fatal: initial subscription mapping persistence encountered an issue. Will self-heal on verification.");
         }
 
-        const finalizeResult = await finalizeSubscriptionCreationLock(uid, subData.id, nowMs, acquiredRevision, env);
+        const finalizeResult = await finalizeSubscriptionCreationLock(uid, subData.id, nowMs, acquiredRevision, env, appliedCoupon?.code || null);
         if (finalizeResult?.superseded) {
           console.warn("Lock reservation was superseded by another request during checkout initialization.");
+        }
+
+        if (appliedCoupon) {
+          await recordCouponPaymentInitiation(uid, null, appliedCoupon, subData.id, isYearly ? "yearly" : "monthly", env, getCouponFirestoreHelpers());
         }
 
         return jsonResponse({
           subscriptionId: subData.id,
           keyId: keyId,
-          amount: 7900,
-          currency: "INR"
+          amount: targetAmount,
+          currency: EXPECTED_PLAN_CURRENCY,
+          isIntroductory: isIntroductory,
+          planId: configuredPlanId,
+          couponApplied: !!appliedCoupon,
+          couponCode: appliedCoupon?.code || null
         }, 200, request);
       }
 
@@ -6388,10 +8469,32 @@ export default {
         }
         
         // Confirm subscription matches configured Plan ID
-        const configuredPlanId = env.RAZORPAY_PLAN_ID?.trim();
-        if (configuredPlanId && subscription.plan_id !== configuredPlanId) {
+        const configuredStandardPlan = (env.RAZORPAY_STANDARD_PLAN_ID || env.RAZORPAY_PLAN_ID)?.trim();
+        const configuredPromoPlan = (env.RAZORPAY_PROMOTIONAL_PLAN_ID || env.RAZORPAY_PLAN_ID)?.trim();
+        const configuredStandardYearlyPlan = (env.RAZORPAY_STANDARD_YEARLY_PLAN_ID || env.RAZORPAY_YEARLY_PLAN_ID || "plan_yearly_std_349")?.trim();
+        const configuredPromoYearlyPlan = (env.RAZORPAY_PROMOTIONAL_YEARLY_PLAN_ID || env.RAZORPAY_YEARLY_PLAN_ID || "plan_yearly_promo_249")?.trim();
+        const validPlanIds = [
+          configuredStandardPlan,
+          configuredPromoPlan,
+          configuredStandardYearlyPlan,
+          configuredPromoYearlyPlan,
+          env.RAZORPAY_PLAN_ID?.trim(),
+          env.RAZORPAY_YEARLY_PLAN_ID?.trim(),
+          "plan_monthly",
+          "plan_yearly"
+        ].filter(Boolean);
+
+        if (subscription.plan_id && validPlanIds.length > 0 && !validPlanIds.includes(subscription.plan_id)) {
           return jsonResponse({ success: false, error: "Subscription plan does not match configured plan." }, 400, request);
         }
+
+        const isYearlyPlan = typeof subscription.plan_id === "string" && (
+          subscription.plan_id.includes("year") ||
+          subscription.plan_id === configuredStandardYearlyPlan ||
+          subscription.plan_id === configuredPromoYearlyPlan ||
+          subscription.plan_id === env.RAZORPAY_YEARLY_PLAN_ID ||
+          subscription.notes?.plan_type === "yearly"
+        );
 
         // Confirm subscription UID ownership (Fail-closed & consistency check)
         const noteUid = subscription.notes?.firebase_uid;
@@ -6426,6 +8529,11 @@ export default {
         const hasAuthoritativePeriod = typeof subscription.current_start === "number" && subscription.current_start > 0 &&
                                        typeof subscription.current_end === "number" && subscription.current_end > 0;
 
+        // Resolve coupon code associated with this subscription
+        const couponCodeFromSub = subscription.notes?.coupon_code;
+        const subDetails = await lookupSubscriptionDetails(subId, env).catch(() => null);
+        const resolvedCouponCode = couponCodeFromSub || subDetails?.couponCode || null;
+
         let capturedPayment = null;
         if (payId) {
           try {
@@ -6441,8 +8549,72 @@ export default {
                 }
 
                 if (paymentData.status === "captured") {
-                  if (typeof paymentData.amount === "number" && paymentData.amount !== EXPECTED_PLAN_AMOUNT_PAISE) {
-                    console.warn(`Payment amount mismatch: expected ${EXPECTED_PLAN_AMOUNT_PAISE}, got ${paymentData.amount}`);
+                  const payAmount = typeof paymentData.amount === "number" ? paymentData.amount : 0;
+                  
+                  // Fetch existing user subscription to inspect renewal count
+                  const existingUserSub = await getFirestoreSubscription(uid, env).catch(() => null);
+                  const currentRenewalCount = existingUserSub?.renewalCount?.integerValue
+                    ? parseInt(existingUserSub.renewalCount.integerValue, 10)
+                    : 0;
+
+                  // Introductory trial payment: ₹2 (200 paise)
+                  const isIntroductoryPayment = (payAmount === INTRODUCTORY_TRIAL_AMOUNT_PAISE);
+
+                  let isAcceptedAmount = false;
+                  let verifyPromoExpectation = null;
+                  if (isIntroductoryPayment) {
+                    const trialRegistryDoc = await getTrialRegistry(uid, env).catch(() => null);
+                    const hasConsumed = trialRegistryDoc && trialRegistryDoc.exists && (
+                      trialRegistryDoc.trialConsumed?.booleanValue === true ||
+                      trialRegistryDoc.fields?.trialConsumed?.booleanValue === true
+                    );
+                    const isSameSub = existingUserSub?.subscriptionId?.stringValue === subId;
+                    if (hasConsumed && !isSameSub) {
+                      console.warn(`Trial verification rejected: UID ${uid} has already consumed one-time free trial eligibility.`);
+                      return jsonResponse({
+                        success: false,
+                        error: "Account has already consumed one-time free trial eligibility.",
+                        code: "TRIAL_ALREADY_CONSUMED"
+                      }, 403, request);
+                    }
+                    isAcceptedAmount = true;
+                  } else if (isYearlyPlan) {
+                    if (resolvedCouponCode) {
+                      // Promotional Yearly: ₹249 (24900 paise) indefinitely for every renewal
+                      isAcceptedAmount = (payAmount === PROMOTIONAL_YEARLY_PLAN_AMOUNT_PAISE);
+                    } else {
+                      // Standard Yearly: ₹349 (34900 paise) indefinitely
+                      isAcceptedAmount = (payAmount === STANDARD_YEARLY_PLAN_AMOUNT_PAISE);
+                    }
+                  } else if (resolvedCouponCode) {
+                    // Promotional Monthly: cycles 1-3 ₹19, cycle 4+ ₹29.
+                    // F-004: cycle number from Razorpay paid_count.
+                    verifyPromoExpectation = resolvePromoMonthlyExpectedAmount({
+                      paidCount: getAuthoritativePaidCount(subscription),
+                      storedRenewalCount: currentRenewalCount,
+                      paymentId: payId,
+                      storedLatestPaymentId: existingUserSub?.latestPaymentId?.stringValue || ""
+                    });
+                    isAcceptedAmount = (payAmount === verifyPromoExpectation.expected);
+                  } else {
+                    // Standard Monthly: ₹39 (3900 paise)
+                    isAcceptedAmount = (payAmount === STANDARD_PLAN_AMOUNT_PAISE);
+                  }
+
+                  if (!isAcceptedAmount) {
+                    logBillingAnomaly("amount_mismatch", {
+                      handler: "verify-subscription",
+                      subscriptionId: subId || null,
+                      paymentId: payId || null,
+                      receivedPaise: payAmount,
+                      expectedPaise: verifyPromoExpectation ? verifyPromoExpectation.expected : null,
+                      cycleNumber: verifyPromoExpectation ? verifyPromoExpectation.cycleNumber : null,
+                      cycleSource: verifyPromoExpectation ? verifyPromoExpectation.source : null,
+                      paidCount: getAuthoritativePaidCount(subscription),
+                      storedRenewalCount: currentRenewalCount,
+                      promo: Boolean(resolvedCouponCode),
+                      yearly: Boolean(isYearlyPlan)
+                    });
                     return jsonResponse({ success: false, error: "Payment amount does not match configured plan." }, 400, request);
                   }
                   const payNoteUid = paymentData.notes?.firebase_uid;
@@ -6456,6 +8628,18 @@ export default {
             }
           } catch (payErr) {
             console.warn("Non-fatal: could not fetch payment entity:", payErr?.name || "Error");
+          }
+        }
+
+        // Check if the payment backing this verification is under dispute
+        if (payId) {
+          const disputeDoc = await getFirestoreDocument(`users/${uid}/subscription_disputes/${payId}`, env).catch(() => null);
+          const payDisputeStatus = disputeDoc?.fields?.status?.stringValue;
+          if (payDisputeStatus === "created" || payDisputeStatus === "under_review" || payDisputeStatus === "action_required" || payDisputeStatus === "lost") {
+            return jsonResponse({
+              success: false,
+              error: "Payment is currently under dispute and cannot be verified to grant entitlement."
+            }, 403, request);
           }
         }
 
@@ -6484,7 +8668,30 @@ export default {
           }, 200, request);
         }
 
-        if (!hasAuthoritativePeriod) {
+        const isIntroPayment = (capturedPayment?.amount === INTRODUCTORY_TRIAL_AMOUNT_PAISE);
+
+        let startMs = null;
+        let endMs = null;
+        if (typeof subscription.current_start === "number" && subscription.current_start > 0) {
+          startMs = subscription.current_start < 1e12 ? subscription.current_start * 1000 : subscription.current_start;
+        }
+        if (typeof subscription.current_end === "number" && subscription.current_end > 0) {
+          endMs = subscription.current_end < 1e12 ? subscription.current_end * 1000 : subscription.current_end;
+        }
+
+        // For introductory trial mandates where Razorpay omits current_start/current_end until recurring billing begins
+        if (isIntroPayment && (!startMs || !endMs)) {
+          const nowMs = Date.now();
+          startMs = nowMs;
+          if (typeof subscription.start_at === "number" && subscription.start_at > 0) {
+            const startAtMs = subscription.start_at < 1e12 ? subscription.start_at * 1000 : subscription.start_at;
+            endMs = startAtMs > nowMs ? startAtMs : nowMs + 7 * 24 * 60 * 60 * 1000;
+          } else {
+            endMs = nowMs + 7 * 24 * 60 * 60 * 1000;
+          }
+        }
+
+        if (!startMs || !endMs) {
           const existingSubscription = await getFirestoreSubscription(uid, env);
           const existingStartMs = Date.parse(existingSubscription?.currentPeriodStart?.timestampValue || "");
           const existingEndMs = Date.parse(existingSubscription?.currentPeriodEnd?.timestampValue || "");
@@ -6509,9 +8716,6 @@ export default {
           }, 503, request);
         }
 
-        const startMs = subscription.current_start < 1e12 ? subscription.current_start * 1000 : subscription.current_start;
-        const endMs = subscription.current_end < 1e12 ? subscription.current_end * 1000 : subscription.current_end;
-
         if (endMs <= startMs) {
           console.warn(`Invalid billing period order: startMs=${startMs}, endMs=${endMs}`);
           return jsonResponse({
@@ -6521,11 +8725,14 @@ export default {
         }
 
         const durationDays = (endMs - startMs) / (24 * 60 * 60 * 1000);
-        if (durationDays < 26 || durationDays > 35) {
-          console.warn(`Non-monthly billing cycle duration detected: ${durationDays} days`);
+        const isValidMonthly = !isYearlyPlan && (durationDays >= 26 && durationDays <= 35);
+        const isValidYearly = isYearlyPlan && (durationDays >= 350 && durationDays <= 380);
+        const isValidTrial = isIntroPayment && (durationDays >= 6 && durationDays <= 8);
+        if (!isValidMonthly && !isValidTrial && !isValidYearly) {
+          console.warn(`Non-monthly/trial/yearly billing cycle duration detected: ${durationDays} days`);
           return jsonResponse({
             success: false,
-            error: "Subscription billing period is not a valid monthly interval."
+            error: "Subscription billing period is not a valid monthly interval, yearly interval or 7-day trial."
           }, 400, request);
         }
 
@@ -6536,11 +8743,39 @@ export default {
           current_start: startMs,
           current_end: endMs,
           charge_at: subscription.charge_at,
-          ended_at: subscription.ended_at
+          ended_at: subscription.ended_at,
+          paid_count: subscription.paid_count,
+          couponCode: resolvedCouponCode,
+          isIntroCharge: isIntroPayment
         }, env);
 
         if (!result?.success) {
           return jsonResponse(result, 400, request);
+        }
+
+        // Record coupon redemption if coupon was applied
+        if (resolvedCouponCode) {
+          const redemptionOutcome = await processCouponRedemptionOutcome(
+            uid,
+            resolvedCouponCode,
+            subscription.id,
+            payId,
+            env,
+            false // client verification: do not throw on transient error
+          );
+          result.couponRedemptionStatus = redemptionOutcome.status;
+          const couponCfg = await getCouponConfig(resolvedCouponCode, env);
+          await markCouponRedemptionClaimed(
+            uid,
+            resolvedCouponCode,
+            subscription.id,
+            payId,
+            0,
+            false,
+            couponCfg,
+            env,
+            getCouponFirestoreHelpers()
+          );
         }
 
         return jsonResponse(result, 200, request);
@@ -6598,6 +8833,17 @@ export default {
         if (!subDoc || !subDoc.exists) {
           return jsonResponse({ success: false, error: "No active recurring subscription found for this account." }, 400, request);
         }
+
+        // Idempotent success if subscription is already scheduled for cancellation at cycle end
+        if (subDoc.cancelAtPeriodEnd?.booleanValue === true) {
+          return jsonResponse({
+            success: true,
+            message: "Subscription is already scheduled for cancellation at cycle end.",
+            cancelAtPeriodEnd: true,
+            currentPeriodEnd: subDoc.currentPeriodEnd?.timestampValue || null
+          }, 200, request);
+        }
+
         const subId = subDoc.subscriptionId?.stringValue;
 
         if (!subId || !subId.startsWith("sub_")) {
@@ -6625,6 +8871,20 @@ export default {
         });
 
         if (!rzpRes.ok) {
+          const rzpError = await rzpRes.json().catch(() => ({}));
+          const rzpDescription = (rzpError?.error?.description || "").toLowerCase();
+          if (rzpRes.status === 400 && (rzpDescription.includes("already cancelled") || rzpDescription.includes("cancel at cycle end"))) {
+            const alreadyResult = await reconcileSubscriptionCancelled(uid, subId, true, null, env);
+            if (!alreadyResult?.success) {
+              return jsonResponse({ success: false, error: "Failed to record subscription cancellation. Please retry." }, 503, request, { "Retry-After": "5" });
+            }
+            return jsonResponse({
+              success: true,
+              message: "Subscription is scheduled for cancellation at cycle end.",
+              cancelAtPeriodEnd: true,
+              currentPeriodEnd: subDoc.currentPeriodEnd?.timestampValue || null
+            }, 200, request);
+          }
           const cancelCategory = rzpRes.status === 400 ? "BAD_REQUEST" :
                                  rzpRes.status === 401 ? "UNAUTHORIZED" :
                                  rzpRes.status === 404 ? "NOT_FOUND" :
@@ -6634,6 +8894,10 @@ export default {
         }
 
         const cancelledSub = await rzpRes.json();
+        // F-006: the Razorpay cancel response is the authoritative current
+        // state; reconcile it in server-authoritative mode (no synthetic
+        // webhook envelope) so it is persisted and does not advance webhook
+        // ordering state.
         const result = await reconcileSubscriptionCancelled(
           uid,
           subId,
@@ -6641,8 +8905,11 @@ export default {
           cancelledSub.current_end,
           env,
           null,
-          { created_at: Math.floor(Date.now() / 1000), payload: { subscription: { entity: cancelledSub } } }
+          null
         );
+        if (!result?.success) {
+          return jsonResponse({ success: false, error: "Failed to record subscription cancellation. Please retry." }, 503, request, { "Retry-After": "5" });
+        }
 
         let finalPeriodEnd = subDoc?.currentPeriodEnd?.timestampValue || null;
         if (typeof cancelledSub.current_end === "number" && cancelledSub.current_end > 0) {
@@ -6752,6 +9019,13 @@ export default {
         }
 
         // 3. Inspect and reconcile candidates with Razorpay
+        // F-006: never report success unless the reconcile write completed.
+        const restoreReconcileFailed = () => jsonResponse(
+          { success: false, error: "Subscription restore could not be saved. Please retry." },
+          503,
+          request,
+          { "Retry-After": "5" }
+        );
         let restoredResult = null;
         for (const candidateId of candidateSubIds) {
           const subscription = await fetchAndVerifyRazorpaySubscription(candidateId, uid, env);
@@ -6762,15 +9036,23 @@ export default {
             if (!credentials.valid) {
               return jsonResponse({ success: false, error: "Subscription recovery is temporarily unavailable." }, 503, request, { "Retry-After": "5" });
             }
-            if (subscription.plan_id !== env.RAZORPAY_PLAN_ID?.trim()) continue;
+            const configuredStandardPlan = (env.RAZORPAY_STANDARD_PLAN_ID || env.RAZORPAY_PLAN_ID)?.trim();
+            const configuredPromoPlan = (env.RAZORPAY_PROMOTIONAL_PLAN_ID || env.RAZORPAY_PLAN_ID)?.trim();
+            if (subscription.plan_id !== configuredStandardPlan && subscription.plan_id !== configuredPromoPlan && subscription.plan_id !== env.RAZORPAY_PLAN_ID?.trim()) continue;
+            const subDetails = await lookupSubscriptionDetails(candidateId, env).catch(() => null);
+            const couponCode = subscription.notes?.coupon_code || subDetails?.couponCode || null;
             restoredResult = {
               success: true,
               restored: false,
               status: "CREATED",
               subscriptionId: candidateId,
               keyId: credentials.keyId,
-              amount: 7900,
-              currency: "INR",
+              amount: INTRODUCTORY_TRIAL_AMOUNT_PAISE, // ₹2 (200 paise) introductory trial amount
+              currency: EXPECTED_PLAN_CURRENCY,
+              isIntroductory: true,
+              planId: subscription.plan_id,
+              couponApplied: !!couponCode,
+              couponCode: couponCode,
               message: "Existing checkout can be resumed."
             };
             break;
@@ -6799,7 +9081,8 @@ export default {
             };
             break;
           } else if (subscription.status === "pending") {
-            await reconcileSubscriptionPending(uid, candidateId, env);
+            const pendingRes = await reconcileSubscriptionPending(uid, candidateId, env);
+            if (!pendingRes?.success) return restoreReconcileFailed();
             restoredResult = {
               success: true,
               restored: true,
@@ -6809,7 +9092,8 @@ export default {
             };
             break;
           } else if (subscription.status === "completed") {
-            await reconcileSubscriptionCompleted(uid, candidateId, subscription.current_end, env);
+            const completedRes = await reconcileSubscriptionCompleted(uid, candidateId, subscription.current_end, env);
+            if (!completedRes?.success) return restoreReconcileFailed();
             const isStillInPeriod = subscription.current_end ? (Date.now() < (subscription.current_end < 1e12 ? subscription.current_end * 1000 : subscription.current_end)) : false;
             restoredResult = {
               success: true,
@@ -6821,7 +9105,8 @@ export default {
             if (isStillInPeriod) break;
           } else if (subscription.status === "cancelled") {
             const isCancelAtCycleEnd = subscription.cancel_at_cycle_end === 1 || subscription.cancel_at_cycle_end === true;
-            await reconcileSubscriptionCancelled(uid, candidateId, isCancelAtCycleEnd, subscription.current_end, env);
+            const cancelledRes = await reconcileSubscriptionCancelled(uid, candidateId, isCancelAtCycleEnd, subscription.current_end, env);
+            if (!cancelledRes?.success) return restoreReconcileFailed();
             const isStillInPeriod = subscription.current_end ? (Date.now() < (subscription.current_end < 1e12 ? subscription.current_end * 1000 : subscription.current_end)) : false;
             if (isCancelAtCycleEnd && isStillInPeriod) {
               restoredResult = {
@@ -6844,7 +9129,8 @@ export default {
               };
             }
           } else if (subscription.status === "halted" || subscription.status === "expired") {
-            await reconcileSubscriptionHalted(uid, candidateId, env);
+            const haltedRes = await reconcileSubscriptionHalted(uid, candidateId, env);
+            if (!haltedRes?.success) return restoreReconcileFailed();
             restoredResult = {
               success: true,
               restored: false,
@@ -7017,6 +9303,12 @@ export default {
                              (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) || null;
         if (!rawRequestId) {
           return jsonResponse({ success: false, error: "Missing or invalid requestId" }, 400, request);
+        }
+        // F-009: requestId becomes part of the server-generated backupId
+        // (`${istDate}_${fencingToken}_${requestId}`), which is later used as
+        // a Firestore path segment. Restrict it to the same safe alphabet.
+        if (!isValidBackupRequestId(rawRequestId)) {
+          return jsonResponse({ success: false, code: "INVALID_REQUEST_ID", error: "Missing or invalid requestId" }, 400, request);
         }
         const requestId = rawRequestId;
 
@@ -7245,6 +9537,12 @@ export default {
         if (!rawRequestId) {
           return jsonResponse({ success: false, error: "Missing or invalid requestId" }, 400, request);
         }
+        // F-009: requestId becomes part of the server-generated backupId
+        // (`${istDate}_${fencingToken}_${requestId}`), which is later used as
+        // a Firestore path segment. Restrict it to the same safe alphabet.
+        if (!isValidBackupRequestId(rawRequestId)) {
+          return jsonResponse({ success: false, code: "INVALID_REQUEST_ID", error: "Missing or invalid requestId" }, 400, request);
+        }
 
         const nowMs = Date.now();
         const todayIstDate = getIstDateString(nowMs);
@@ -7429,6 +9727,9 @@ export default {
         if (!backupId || dailyRecords.length === 0) {
           return jsonResponse({ success: false, error: "Missing backupId or dailyRecords" }, 400, request);
         }
+        if (!isValidBackupId(backupId)) {
+          return jsonResponse({ success: false, code: "INVALID_BACKUP_ID", error: "Invalid backupId" }, 400, request);
+        }
 
         const manifestDoc = await getFirestoreDocument(`users/${uid}/backup_manifests/${backupId}`, env);
         const parsedManifest = parseManifestDoc(manifestDoc);
@@ -7544,6 +9845,9 @@ export default {
 
         if (!backupId || !requestId) {
           return jsonResponse({ success: false, error: "Missing backupId or requestId" }, 400, request);
+        }
+        if (!isValidBackupId(backupId)) {
+          return jsonResponse({ success: false, code: "INVALID_BACKUP_ID", error: "Invalid backupId" }, 400, request);
         }
 
         const manifestDoc = await getFirestoreDocument(`users/${uid}/backup_manifests/${backupId}`, env);
@@ -7778,6 +10082,12 @@ export default {
           return jsonResponse({ success: false, error: "Missing or invalid idempotencyKey" }, 400, request);
         }
         const idempotencyKey = rawKey;
+
+        // F-009: a client-supplied backupId is only ever resolved under the
+        // caller's own users/${uid}/ tree, and must be a safe single segment.
+        if (typeof body.backupId === "string" && body.backupId.trim().length > 0 && !isValidBackupId(body.backupId.trim())) {
+          return jsonResponse({ success: false, code: "INVALID_BACKUP_ID", error: "Invalid backupId" }, 400, request);
+        }
 
         // 3. Authoritative server dates
         const nowMs = Date.now();
@@ -8020,6 +10330,10 @@ export default {
             const newAttempt = currentAttempt + 1;
             let targetBackupId = (typeof body.backupId === "string" && body.backupId.trim()) ||
                                  todayClaim.pinnedSnapshotId || parsedStatus.activeBackupId;
+            if (targetBackupId && !isValidBackupId(targetBackupId)) {
+              // Stored pointer with an unsafe shape: never interpolate it.
+              targetBackupId = null;
+            }
 
             let manifestDoc = targetBackupId ? await getFirestoreDocument(`users/${uid}/backup_manifests/${targetBackupId}`, env) : null;
             let parsedManifest = parseManifestDoc(manifestDoc);
@@ -8116,6 +10430,10 @@ export default {
         // 7. UNCLAIMED: Initial restore reservation of the day
         const explicitBackupRequested = typeof body.backupId === "string" && body.backupId.trim().length > 0;
         let targetBackupId = (explicitBackupRequested ? body.backupId.trim() : null) || parsedStatus.activeBackupId;
+        if (targetBackupId && !isValidBackupId(targetBackupId)) {
+          // Stored pointer with an unsafe shape: never interpolate it.
+          targetBackupId = null;
+        }
         let manifestDoc = targetBackupId ? await getFirestoreDocument(`users/${uid}/backup_manifests/${targetBackupId}`, env) : null;
         let parsedManifest = parseManifestDoc(manifestDoc);
         let isLegacy = false;
@@ -8688,6 +11006,13 @@ export default {
         if (!idempotencyKey || !backupId) {
           return jsonResponse({ success: false, error: "Missing idempotencyKey or backupId" }, 400, request);
         }
+        // F-009: strict format validation before any Firestore access.
+        // searchParams.get() has already percent-decoded once, so encoded
+        // traversal (%2e%2e%2f) arrives here as "../" and double-encoded
+        // input still contains "%"; both fail the allow-list.
+        if (!isValidBackupId(backupId)) {
+          return jsonResponse({ success: false, code: "INVALID_BACKUP_ID", error: "Invalid backupId" }, 400, request);
+        }
 
         const nowMs = Date.now();
         const todayIstDate = getIstDateString(nowMs);
@@ -8717,6 +11042,21 @@ export default {
         if (claim.pinStatus !== "PINNED") {
           return jsonResponse({ success: false, code: "PIN_LEASE_EXPIRED", error: "Restore pin lease has expired" }, 410, request);
         }
+        // A PINNED claim past its offline grace window is expired even if the
+        // reconciler has not yet flipped it to EXPIRED.
+        if (claim.offlineGraceExpiresAtMs && nowMs > claim.offlineGraceExpiresAtMs) {
+          return jsonResponse({ success: false, code: "PIN_LEASE_EXPIRED", error: "Restore pin lease has expired" }, 410, request);
+        }
+
+        // F-009: the authoritative snapshot is the one pinned on the caller's
+        // own server-side restore claim (daily_quota_claims/${uid}_..._RESTORE).
+        // The query parameter must match it exactly; it can never select a
+        // different snapshot. Checked before the lease renewal write so an
+        // unauthorized request has no side effects. The response is identical
+        // for every non-pinned ID and never touches another user's data.
+        if (!claim.pinnedSnapshotId || claim.pinnedSnapshotId !== backupId || !isValidBackupId(claim.pinnedSnapshotId)) {
+          return jsonResponse({ success: false, code: "RESTORE_NOT_AUTHORIZED", error: "Restore session is not authorized for this backup" }, 403, request);
+        }
 
         // Renew active streaming lease
         const pinLeaseExpiresAtMs = nowMs + 15 * 60 * 1000;
@@ -8733,7 +11073,7 @@ export default {
         }];
         await commitFirestoreBatch(writes, env).catch(() => {});
 
-        const records = await fetchSnapshotRecords(uid, backupId, env);
+        const records = await fetchSnapshotRecords(uid, claim.pinnedSnapshotId, env);
         // Slice 200 records per chunk
         const start = chunkIndex * 200;
         const chunkRecords = records.slice(start, start + 200);
@@ -8772,10 +11112,189 @@ export default {
         );
       }
 
+      // ---------------------------------------------------------------------
+      // ADMIN COUPON MANAGEMENT & ANALYTICS ENDPOINTS
+      // Protected by Firebase ID token verification + ADMIN_UIDS allowlist
+      // ---------------------------------------------------------------------
+      if (path.startsWith("/api/admin/")) {
+        const adminAuth = await authenticateAdminRequest(request, env, authenticateRequest);
+        if (!adminAuth.authorized) {
+          return jsonResponse({ error: adminAuth.error }, adminAuth.status, request);
+        }
+
+        const helpers = getCouponFirestoreHelpers();
+
+        // Helper to load all coupons (Firestore + in-memory PROMO19/PROMOYEAR fallback)
+        const loadAllCoupons = async () => {
+          const fsDocs = await listFirestoreDocuments("coupons", env, 1000);
+          const map = new Map();
+          for (const [k, v] of Object.entries(COUPONS)) {
+            map.set(k, computeCouponAnalytics({
+              ...v,
+              isActive: v.active !== false,
+              initialPrice: v.introAmountPaise,
+              renewalPrice: v.renewalAmountPaise,
+              standardPrice: v.standardAmountPaise,
+              yearlyInitialPrice: v.yearlyIntroAmountPaise,
+              yearlyRenewalPrice: v.yearlyRenewalAmountPaise,
+              yearlyStandardPrice: v.yearlyStandardAmountPaise,
+              maxClaims: v.maxRedemptions || 0,
+              successfulClaims: 0,
+              totalApplications: 0,
+              totalPaymentAttempts: 0,
+              failedPayments: 0,
+              abandonedCheckouts: 0,
+              refundCount: 0,
+              totalRevenuePaise: 0,
+              initialRevenuePaise: 0,
+              renewalRevenuePaise: 0,
+              refundedRevenuePaise: 0
+            }));
+          }
+          for (const doc of fsDocs) {
+            const norm = normalizeCouponDoc(doc, env);
+            if (norm) {
+              map.set(norm.code, computeCouponAnalytics(norm));
+            }
+          }
+          return Array.from(map.values());
+        };
+
+        if (path === "/api/admin/coupons" && request.method === "GET") {
+          const coupons = await loadAllCoupons();
+          return jsonResponse({ coupons }, 200, request);
+        }
+
+        if (path === "/api/admin/coupons" && request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const rawCode = typeof body.code === "string" ? body.code.trim().toUpperCase() : "";
+          if (!/^[A-Z0-9_-]{3,30}$/.test(rawCode)) {
+            return jsonResponse({ error: "Invalid coupon code format (3-30 alphanumeric, _ or -)." }, 400, request);
+          }
+          const existing = await getFirestoreDocument(`coupons/${rawCode}`, env);
+          if (existing && existing.exists) {
+            return jsonResponse({ error: `Coupon ${rawCode} already exists.` }, 409, request);
+          }
+          const nowIso = new Date().toISOString();
+          const fields = buildCouponFirestoreFields({ ...body, code: rawCode, createdAt: nowIso }, nowIso);
+          await helpers.createFirestoreDocumentIfAbsent(`coupons/${rawCode}`, fields, env);
+          const created = normalizeCouponDoc({ fields }, env);
+          return jsonResponse({ coupon: computeCouponAnalytics(created) }, 201, request);
+        }
+
+        if (path.startsWith("/api/admin/coupons/") && (request.method === "PATCH" || request.method === "PUT")) {
+          const codeParam = decodeURIComponent(path.slice("/api/admin/coupons/".length)).trim().toUpperCase();
+          if (!/^[A-Z0-9_-]{3,30}$/.test(codeParam)) {
+            return jsonResponse({ error: "Invalid coupon code." }, 400, request);
+          }
+          const body = await request.json().catch(() => ({}));
+          const existingDoc = await getFirestoreDocument(`coupons/${codeParam}`, env);
+          let currentCoupon = existingDoc?.exists ? normalizeCouponDoc(existingDoc, env) : null;
+          if (!currentCoupon && COUPONS[codeParam]) {
+            currentCoupon = { ...COUPONS[codeParam], isActive: COUPONS[codeParam].active !== false };
+          }
+          if (!currentCoupon) {
+            return jsonResponse({ error: "Coupon not found." }, 404, request);
+          }
+          const merged = {
+            ...currentCoupon,
+            ...body,
+            code: codeParam,
+            // Never allow overwriting authoritative counters via PATCH
+            successfulClaims: currentCoupon.successfulClaims || 0,
+            totalApplications: currentCoupon.totalApplications || 0,
+            totalPaymentAttempts: currentCoupon.totalPaymentAttempts || 0,
+            failedPayments: currentCoupon.failedPayments || 0,
+            abandonedCheckouts: currentCoupon.abandonedCheckouts || 0,
+            refundCount: currentCoupon.refundCount || 0,
+            totalRevenuePaise: currentCoupon.totalRevenuePaise || 0,
+            initialRevenuePaise: currentCoupon.initialRevenuePaise || 0,
+            renewalRevenuePaise: currentCoupon.renewalRevenuePaise || 0,
+            refundedRevenuePaise: currentCoupon.refundedRevenuePaise || 0
+          };
+          const nowIso = new Date().toISOString();
+          const fields = buildCouponFirestoreFields(merged, nowIso);
+          await setFirestoreDocument(`coupons/${codeParam}`, fields, env);
+          const updated = normalizeCouponDoc({ fields }, env);
+          return jsonResponse({ coupon: computeCouponAnalytics(updated) }, 200, request);
+        }
+
+        if (path === "/api/admin/redemptions" && request.method === "GET") {
+          const couponFilter = (url.searchParams.get("couponCode") || "").trim().toUpperCase();
+          const statusFilter = (url.searchParams.get("paymentStatus") || "").trim().toUpperCase();
+          const startDate = url.searchParams.get("startDate") ? new Date(url.searchParams.get("startDate")).getTime() : null;
+          const endDate = url.searchParams.get("endDate") ? new Date(url.searchParams.get("endDate")).getTime() : null;
+          const search = (url.searchParams.get("search") || "").trim().toLowerCase();
+          const format = (url.searchParams.get("format") || "json").toLowerCase();
+
+          const docs = await listFirestoreDocuments("coupon_redemptions", env, 5000);
+          let redemptions = docs.map(normalizeRedemptionDoc);
+
+          if (couponFilter) {
+            redemptions = redemptions.filter((r) => r.couponCode.toUpperCase() === couponFilter);
+          }
+          if (statusFilter) {
+            redemptions = redemptions.filter((r) => r.paymentStatus.toUpperCase() === statusFilter);
+          }
+          if (startDate && Number.isFinite(startDate)) {
+            redemptions = redemptions.filter((r) => r.appliedAt && new Date(r.appliedAt).getTime() >= startDate);
+          }
+          if (endDate && Number.isFinite(endDate)) {
+            redemptions = redemptions.filter((r) => r.appliedAt && new Date(r.appliedAt).getTime() <= endDate);
+          }
+          if (search) {
+            redemptions = redemptions.filter((r) =>
+              (r.userId || "").toLowerCase().includes(search) ||
+              (r.userEmail || "").toLowerCase().includes(search) ||
+              (r.couponCode || "").toLowerCase().includes(search) ||
+              (r.razorpayPaymentId || "").toLowerCase().includes(search) ||
+              (r.subscriptionId || "").toLowerCase().includes(search)
+            );
+          }
+
+          redemptions.sort((a, b) => new Date(b.appliedAt || 0).getTime() - new Date(a.appliedAt || 0).getTime());
+
+          if (format === "csv") {
+            const csv = redemptionsToCsv(redemptions);
+            return new Response(csv, {
+              status: 200,
+              headers: {
+                ...getCorsHeaders(request),
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": "attachment; filename=\"coupon_redemptions.csv\""
+              }
+            });
+          }
+
+          return jsonResponse({ redemptions, total: redemptions.length }, 200, request);
+        }
+
+        if (path === "/api/admin/analytics" && request.method === "GET") {
+          const coupons = await loadAllCoupons();
+          const overview = {
+            totalCoupons: coupons.length,
+            activeCoupons: coupons.filter((c) => c.isActive).length,
+            inactiveCoupons: coupons.filter((c) => !c.isActive).length,
+            totalApplications: coupons.reduce((s, c) => s + (c.totalApplications || 0), 0),
+            totalPaymentAttempts: coupons.reduce((s, c) => s + (c.totalPaymentAttempts || 0), 0),
+            totalSuccessfulClaims: coupons.reduce((s, c) => s + (c.successfulClaims || 0), 0),
+            netSuccessfulClaims: coupons.reduce((s, c) => s + (c.netSuccessfulClaims || 0), 0),
+            totalFailedPayments: coupons.reduce((s, c) => s + (c.failedPayments || 0), 0),
+            totalAbandonedCheckouts: coupons.reduce((s, c) => s + (c.abandonedCheckouts || 0), 0),
+            totalRefunds: coupons.reduce((s, c) => s + (c.refundCount || 0), 0),
+            totalRevenuePaise: coupons.reduce((s, c) => s + (c.totalRevenuePaise || 0), 0),
+            netRevenuePaise: coupons.reduce((s, c) => s + (c.netRevenuePaise || 0), 0)
+          };
+          return jsonResponse({ overview, coupons }, 200, request);
+        }
+
+        return jsonResponse({ error: "Admin endpoint not found" }, 404, request);
+      }
+
       return jsonResponse({ error: "Not Found" }, 404, request);
 
     } catch (err) {
-      console.error("Worker unhandled error:", err?.name || "Error");
+      console.error("Worker unhandled error:", err?.name || "Error", err?.message, err?.stack);
       const isAuthErr = err.message && (err.message.includes("Unauthorized") || err.message.includes("AppCheckUnauthorized"));
       const statusCode = isAuthErr ? 401 : 500;
       const errorMsg = isAuthErr ? (err.message || "Unauthorized") : "Internal Server Error";
@@ -8790,6 +11309,7 @@ export default {
         console.error("Scheduled purge sweep aborted due to discovery failure:", outcome.error);
       }
       await reconcileExpiredPins(env);
+      await reconcilePendingCouponRedemptions(env, 25);
     } catch (err) {
       console.error("Scheduled handler error:", err?.name || "Error");
     }
@@ -8828,6 +11348,11 @@ export {
   parseQuotaClaimDoc,
   parseManifestDoc,
   fetchSnapshotRecords,
+  isValidBackupId,
+  isValidBackupRequestId,
+  extractAuthoritativeEventTimeMs,
+  isEventStale,
+  resolvePromoMonthlyExpectedAmount,
   getFirestoreBackupStatus,
   parseBackupStatusDoc,
   claimBackupSlotAtomic,
@@ -8844,6 +11369,23 @@ export {
   fetchAndVerifyRazorpaySubscription,
   reconcileSubscriptionActivation,
   reconcileSubscriptionCancelled,
+  INTRODUCTORY_TRIAL_AMOUNT_PAISE,
+  STANDARD_PLAN_AMOUNT_PAISE,
+  PROMOTIONAL_BASE_PLAN_AMOUNT_PAISE,
+  PROMOTIONAL_DISCOUNTED_PLAN_AMOUNT_PAISE,
   EXPECTED_PLAN_AMOUNT_PAISE,
-  EXPECTED_PLAN_CURRENCY
+  PROMOTIONAL_PLAN_AMOUNT_PAISE,
+  EXPECTED_PLAN_CURRENCY,
+  COUPONS,
+  getCouponConfig,
+  validateCouponForUser,
+  recordCouponRedemption,
+  isSameCouponRedemption,
+  processCouponRedemptionOutcome,
+  updateSubscriptionMapRedemptionStatus,
+  reconcilePendingCouponRedemptions,
+  lookupSubscriptionDetails,
+  recordPaymentUidMap,
+  lookupPaymentDetails,
+  reconcileDisputeEvent
 };

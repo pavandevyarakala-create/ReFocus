@@ -34,6 +34,7 @@ import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
+@androidx.compose.runtime.Immutable
 data class UserAuthData(
     val email: String,
     val displayName: String,
@@ -211,32 +212,32 @@ class GoogleAuthManager @Inject constructor(
                     val firebaseCredential = GoogleAuthProvider.getCredential(rawGoogleIdToken, null)
                     val authResult = Firebase.auth.signInWithCredential(firebaseCredential).await()
                     val tAuthDone = android.os.SystemClock.elapsedRealtime()
-                    Log.d("FirebaseAuth", "Firebase Auth successful for user: ${authResult.user?.uid}")
+                    Log.d("FirebaseAuth", "Firebase Auth successful")
                     Log.d("AUTH_PERF", "[AUTH_PERF] Stage 4 (Firebase signInWithCredential): ${tAuthDone - tFirebase}ms (Total so far: ${tAuthDone - tapTimestampMs}ms)")
                     Result.success(userData)
                 } catch (e: FirebaseNetworkException) {
-                    Log.e("FirebaseAuth", "Firebase Network Exception", e)
+                    Log.e("FirebaseAuth", "Firebase Network Exception: ${e.javaClass.simpleName}")
                     Result.failure(GoogleAuthException.NetworkError("Network error connecting to Firebase", e))
                 } catch (e: FirebaseAuthInvalidCredentialsException) {
-                    Log.e("FirebaseAuth", "Firebase Invalid Credentials", e)
+                    Log.e("FirebaseAuth", "Firebase Invalid Credentials: ${e.javaClass.simpleName}")
                     Result.failure(GoogleAuthException.FirebaseAuthFailed("Invalid credentials. Please try signing in again.", e))
                 } catch (e: FirebaseAuthInvalidUserException) {
-                    Log.e("FirebaseAuth", "Firebase Invalid User", e)
+                    Log.e("FirebaseAuth", "Firebase Invalid User: ${e.javaClass.simpleName}")
                     Result.failure(GoogleAuthException.FirebaseAuthFailed("Account has been disabled or removed.", e))
                 } catch (e: Exception) {
-                    Log.e("FirebaseAuth", "Firebase Auth failed", e)
+                    Log.e("FirebaseAuth", "Firebase Auth failed: ${e.javaClass.simpleName}")
                     Result.failure(GoogleAuthException.FirebaseAuthFailed(e.message ?: "Firebase authentication failed", e))
                 }
             }
         } catch (e: Throwable) {
             if (isCancellationException(e)) {
-                Log.d("GoogleAuth", "Sign-in cancelled by user (${e.javaClass.simpleName}: ${e.message})")
+                Log.d("GoogleAuth", "Sign-in cancelled by user (${e.javaClass.simpleName})")
                 return Result.failure(GoogleAuthException.UserCancelled())
             }
 
             when (e) {
                 is IllegalStateException -> {
-                    Log.e("GoogleAuth", "Google Sign-In build configuration error", e)
+                    Log.e("GoogleAuth", "Google Sign-In build configuration error: ${e.javaClass.simpleName}")
                     return Result.failure(
                         GoogleAuthException.ConfigurationError(
                             message = e.message ?: "Google Sign-In configuration is missing for this build variant.",
@@ -245,7 +246,7 @@ class GoogleAuthManager @Inject constructor(
                     )
                 }
                 is NoCredentialException -> {
-                    Log.w("GoogleAuth", "NoCredentialException: ${e.message}", e)
+                    Log.w("GoogleAuth", "NoCredentialException: ${e.javaClass.simpleName}")
                     return Result.failure(
                         GoogleAuthException.NoAccountsAvailable(
                             message = "No Google account found on this device.",
@@ -254,7 +255,7 @@ class GoogleAuthManager @Inject constructor(
                     )
                 }
                 is GetCredentialProviderConfigurationException -> {
-                    Log.e("GoogleAuth", "Credential provider configuration error", e)
+                    Log.e("GoogleAuth", "Credential provider configuration error: ${e.javaClass.simpleName}")
                     return Result.failure(
                         GoogleAuthException.ConfigurationError(
                             message = "Google Play Services is not configured or needs update.",
@@ -263,19 +264,19 @@ class GoogleAuthManager @Inject constructor(
                     )
                 }
                 is GetCredentialCustomException -> {
-                    Log.e("GoogleAuth", "Custom credential exception: ${e.type}", e)
+                    Log.e("GoogleAuth", "Custom credential exception: ${e.type}")
                     return Result.failure(GoogleAuthException.UnexpectedError("Sign in failed: ${e.message ?: e.type}", e))
                 }
                 is GetCredentialUnknownException -> {
-                    Log.e("GoogleAuth", "Unknown credential exception", e)
+                    Log.e("GoogleAuth", "Unknown credential exception: ${e.javaClass.simpleName}")
                     return Result.failure(GoogleAuthException.UnexpectedError("Google Sign-In encountered an issue: ${e.message}", e))
                 }
                 is GetCredentialException -> {
-                    Log.e("GoogleAuth", "GetCredentialException: ${e.javaClass.simpleName} - ${e.message}", e)
+                    Log.e("GoogleAuth", "GetCredentialException: ${e.javaClass.simpleName}")
                     return Result.failure(GoogleAuthException.UnexpectedError(e.message ?: "Sign-in failed", e))
                 }
                 else -> {
-                    Log.e("GoogleAuth", "Unexpected exception during Google Sign In", e)
+                    Log.e("GoogleAuth", "Unexpected exception during Google Sign In: ${e.javaClass.simpleName}")
                     return Result.failure(GoogleAuthException.UnexpectedError(e.message ?: "Unexpected error occurred", e))
                 }
             }
@@ -286,17 +287,17 @@ class GoogleAuthManager @Inject constructor(
         try {
             Firebase.auth.signOut()
         } catch (e: Exception) {
-            Log.e("GoogleAuth", "Firebase.auth.signOut() failed", e)
+            Log.e("GoogleAuth", "Firebase.auth.signOut() failed: ${e.javaClass.simpleName}")
         }
 
         try {
             credentialManager.clearCredentialState(ClearCredentialStateRequest())
             Result.success(Unit)
         } catch (e: ClearCredentialException) {
-            Log.e("GoogleAuth", "ClearCredentialException during sign out", e)
+            Log.e("GoogleAuth", "ClearCredentialException during sign out: ${e.javaClass.simpleName}")
             Result.failure(e)
         } catch (e: Exception) {
-            Log.e("GoogleAuth", "Unexpected Exception during sign out", e)
+            Log.e("GoogleAuth", "Unexpected Exception during sign out: ${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }
@@ -316,10 +317,10 @@ class GoogleAuthManager @Inject constructor(
                 )
                 Result.success(Pair(googleIdTokenCredential.idToken, userData))
             } catch (e: GoogleIdTokenParsingException) {
-                Log.e("GoogleAuth", "Error parsing GoogleIdTokenCredential data", e)
+                Log.e("GoogleAuth", "Error parsing GoogleIdTokenCredential data: ${e.javaClass.simpleName}")
                 Result.failure(GoogleAuthException.ConfigurationError("Failed to parse Google account credentials", e))
             } catch (e: Exception) {
-                Log.e("GoogleAuth", "Unexpected error parsing credential", e)
+                Log.e("GoogleAuth", "Unexpected error parsing credential: ${e.javaClass.simpleName}")
                 Result.failure(GoogleAuthException.UnexpectedError("Failed to process Google sign-in response", e))
             }
         } else {

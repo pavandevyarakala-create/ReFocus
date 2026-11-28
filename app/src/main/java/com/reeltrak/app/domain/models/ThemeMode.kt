@@ -9,6 +9,7 @@ package com.reeltrak.app.domain.models
  * - DARK: Deep charcoal/near-black foundation, warm-white type, luminous muted-lime.
  */
 enum class ThemeMode(val label: String, val description: String) {
+    SYSTEM("System", "Follow Android device setting"),
     LIGHT("Light", "Warm ivory foundation"),
     DARK("Dark", "Deep charcoal foundation")
 }

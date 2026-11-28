@@ -45,6 +45,18 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /payment_events/{paymentId} {
+      allow read, write: if false;
+    }
+
+    match /coupons/{couponCode} {
+      allow read, write: if false;
+    }
+
+    match /coupon_redemptions/{redemptionId} {
+      allow read, write: if false;
+    }
+
     // User Profile Document
     match /users/{userId} {
       // Users can read their own profile document
@@ -140,6 +152,15 @@ service cloud.firestore {
       // Allows authenticated owner to READ their own backup status.
       // Writing is STRICTLY PROHIBITED for clients — only Cloudflare Worker / Admin SDK may write.
       match /backup/{documentId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
+
+      // 7. Server-Authoritative Account-Level Coupon Redemptions
+      // Path: /users/{userId}/coupon_redemptions/{documentId}
+      // Allows authenticated owner to READ their own coupon status.
+      // Writing is strictly reserved for the Cloudflare Worker.
+      match /coupon_redemptions/{documentId} {
         allow read: if isOwner(userId);
         allow write: if false;
       }

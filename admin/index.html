@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reelfocus — Coupon Management & Analytics</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #181b23;
+      --border: #2a2f3d;
+      --text: #e6e8ef;
+      --muted: #9aa0b2;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1280px; margin: 0 auto; padding: 24px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 16px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 1.4rem; }
+    .auth-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input, select, button {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 8px 12px; font-size: 0.9rem;
+    }
+    button { cursor: pointer; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+    button:hover { background: var(--accent-hover); }
+    button.secondary { background: var(--surface); border-color: var(--border); }
+    button.secondary:hover { background: #222632; }
+    .auth-screen {
+      max-width: 440px; margin: 80px auto; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 12px; padding: 32px; text-align: center;
+    }
+    .auth-screen h2 { margin-top: 0; }
+    .auth-screen p { color: var(--muted); font-size: 0.92rem; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px; margin-bottom: 28px;
+    }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+    }
+    .card .label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .card .value { font-size: 1.5rem; font-weight: 700; margin-top: 4px; }
+    .section-header {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+      gap: 12px; margin: 28px 0 12px;
+    }
+    .section-header h2 { margin: 0; font-size: 1.15rem; }
+    .filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 600; background: #14171f; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+    }
+    .badge.active, .badge.CLAIMED { background: rgba(34,197,94,0.15); color: var(--green); }
+    .badge.inactive, .badge.FAILED, .badge.CANCELLED { background: rgba(239,68,68,0.15); color: var(--red); }
+    .badge.APPLIED, .badge.PAYMENT_INITIATED, .badge.REFUNDED { background: rgba(245,158,11,0.15); color: var(--amber); }
+    dialog {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 20px; max-width: 480px; width: 100%;
+    }
+    dialog::backdrop { background: rgba(0,0,0,0.65); }
+    .form-grid { display: grid; gap: 10px; margin: 14px 0; }
+    .form-grid label { display: grid; gap: 4px; font-size: 0.85rem; color: var(--muted); }
+    .error-banner {
+      background: rgba(239,68,68,0.15); border: 1px solid var(--red); color: #fecaca;
+      padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; display: none;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Reelfocus Coupon Management &amp; Analytics</h1>
+      <div class="auth-bar">
+        <input id="apiBase" type="text" placeholder="Worker URL (e.g. https://...workers.dev)" size="34" />
+        <span id="userBadge" class="hidden" style="color:var(--muted);font-size:0.88rem;"></span>
+        <button id="logoutBtn" class="secondary hidden">Sign Out</button>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="error-banner"></div>
+
+    <!-- Sign-In Screen -->
+    <section id="loginScreen" class="auth-screen">
+      <h2>Admin Sign-In</h2>
+      <p>Sign in with your authorized Google account to manage Reelfocus coupons and view analytics.</p>
+      <button id="googleSignInBtn" style="width:100%;padding:12px;">Sign in with Google</button>
+    </section>
+
+    <!-- Unauthorized Screen -->
+    <section id="unauthorizedScreen" class="auth-screen hidden">
+      <h2 style="color:var(--red);">Unauthorized Access</h2>
+      <p id="unauthDetails">Your account is not in the server-side admin allowlist.</p>
+      <button id="unauthSignOutBtn" class="secondary" style="width:100%;padding:10px;margin-top:12px;">Sign Out</button>
+    </section>
+
+    <!-- Main Dashboard (visible only after server-side admin verification) -->
+    <main id="dashboardMain" class="hidden">
+      <section class="grid" id="overviewGrid">
+        <div class="card"><div class="label">Total Coupons</div><div class="value" id="ovTotalCoupons">—</div></div>
+        <div class="card"><div class="label">Active / Inactive</div><div class="value" id="ovActiveInactive">—</div></div>
+        <div class="card"><div class="label">Total Applications</div><div class="value" id="ovApplications">—</div></div>
+        <div class="card"><div class="label">Successful Claims</div><div class="value" id="ovClaims">—</div></div>
+        <div class="card"><div class="label">Net Claims</div><div class="value" id="ovNetClaims">—</div></div>
+        <div class="card"><div class="label">Net Revenue</div><div class="value" id="ovNetRevenue">—</div></div>
+      </section>
+
+      <div class="section-header">
+        <h2>Coupons</h2>
+        <button id="newCouponBtn">+ Create Coupon</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Code</th><th>Status</th><th>Initial / Renewal</th><th>Max Claims</th>
+              <th>Claims (Net)</th><th>Remaining</th><th>Applications</th><th>Attempts</th>
+              <th>Failed</th><th>Refunds</th><th>Conv. Rate</th><th>Expires</th><th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="couponsBody"></tbody>
+        </table>
+      </div>
+
+      <div class="section-header">
+        <h2>Redemption History</h2>
+        <button id="exportCsvBtn" class="secondary">Export CSV</button>
+      </div>
+      <div class="filters">
+        <input id="filterSearch" type="text" placeholder="Search UID, email, payment ID..." size="26" />
+        <input id="filterCoupon" type="text" placeholder="Coupon code" size="14" />
+        <select id="filterStatus">
+          <option value="">All Statuses</option>
+          <option value="APPLIED">APPLIED</option>
+          <option value="PAYMENT_INITIATED">PAYMENT_INITIATED</option>
+          <option value="CLAIMED">CLAIMED</option>
+          <option value="FAILED">FAILED</option>
+          <option value="CANCELLED">CANCELLED</option>
+          <option value="ABANDONED">ABANDONED</option>
+          <option value="REFUNDED">REFUNDED</option>
+        </select>
+        <input id="filterStart" type="date" />
+        <input id="filterEnd" type="date" />
+        <button id="applyFiltersBtn" class="secondary">Apply Filters</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>User ID</th><th>Email</th><th>Coupon</th><th>Applied At</th>
+              <th>Amount</th><th>Payment Status</th><th>Razorpay Payment ID</th><th>Refund Status</th>
+            </tr>
+          </thead>
+          <tbody id="redemptionsBody"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="couponDialog">
+    <h3 id="dialogTitle" style="margin:0;">Create Coupon</h3>
+    <form id="couponForm" class="form-grid">
+      <label>Code <input name="code" required placeholder="e.g. LAUNCH50" /></label>
+      <label>Description <input name="description" placeholder="Internal description" /></label>
+      <label>Initial Price (paise) <input name="initialPrice" type="number" value="1900" required /></label>
+      <label>Renewal Price (paise) <input name="renewalPrice" type="number" value="2900" required /></label>
+      <label>Max Claims (0 = unlimited) <input name="maxClaims" type="number" value="0" required /></label>
+      <label>Per-User Limit <input name="perUserLimit" type="number" value="1" required /></label>
+      <label>Expires At (optional) <input name="expiresAt" type="datetime-local" /></label>
+      <label style="display:flex;align-items:center;gap:8px;">
+        <input name="isActive" type="checkbox" checked style="width:auto;" /> Active
+      </label>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+        <button type="button" id="cancelDialogBtn" class="secondary">Cancel</button>
+        <button type="submit">Save Coupon</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyBilmiuqvT56rMlShcdW1R7X39d1vYj8MA",
+      authDomain: "refocus-504119.firebaseapp.com",
+      projectId: "refocus-504119"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const provider = new GoogleAuthProvider();
+
+    const $ = (id) => document.getElementById(id);
+    const apiBaseInput = $("apiBase");
+    apiBaseInput.value = localStorage.getItem("rf_admin_base") || "https://refocus-razorpay-worker.workers.dev";
+    apiBaseInput.addEventListener("change", () => localStorage.setItem("rf_admin_base", apiBaseInput.value.trim()));
+
+    let currentUser = null;
+
+    function showError(msg) {
+      const b = $("errorBanner");
+      b.textContent = msg;
+      b.style.display = msg ? "block" : "none";
+    }
+
+    async function apiFetch(path, options = {}, forceRefresh = false) {
+      if (!currentUser) throw new Error("Not signed in.");
+      const base = apiBaseInput.value.trim().replace(/\/+$/, "");
+      if (!base) throw new Error("Enter Worker URL.");
+      const token = await currentUser.getIdToken(forceRefresh);
+      const res = await fetch(base + path, {
+        ...options,
+        headers: {
+          "Authorization": "Bearer " + token,
+          "Content-Type": "application/json",
+          ...(options.headers || {})
+        }
+      });
+      if (res.status === 401 && !forceRefresh) {
+        return apiFetch(path, options, true);
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: res.statusText }));
+        const error = new Error(err.error || "Request failed: " + res.status);
+        error.status = res.status;
+        throw error;
+      }
+      return res;
+    }
+
+    const fmtInr = (paise) => "₹" + ((paise || 0) / 100).toFixed(2);
+    const fmtDate = (iso) => iso ? new Date(iso).toLocaleString() : "—";
+
+    async function loadDashboard() {
+      showError("");
+      try {
+        const res = await apiFetch("/api/admin/analytics");
+        const data = await res.json();
+        $("loginScreen").classList.add("hidden");
+        $("unauthorizedScreen").classList.add("hidden");
+        $("dashboardMain").classList.remove("hidden");
+
+        const ov = data.overview || {};
+        $("ovTotalCoupons").textContent = ov.totalCoupons ?? 0;
+        $("ovActiveInactive").textContent = `${ov.activeCoupons ?? 0} / ${ov.inactiveCoupons ?? 0}`;
+        $("ovApplications").textContent = ov.totalApplications ?? 0;
+        $("ovClaims").textContent = ov.totalSuccessfulClaims ?? 0;
+        $("ovNetClaims").textContent = ov.netSuccessfulClaims ?? 0;
+        $("ovNetRevenue").textContent = fmtInr(ov.netRevenuePaise);
+
+        const tbody = $("couponsBody");
+        tbody.innerHTML = "";
+        for (const c of (data.coupons || [])) {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td><strong>${c.code}</strong></td>
+            <td><span class="badge ${c.isActive ? "active" : "inactive"}">${c.isActive ? "ACTIVE" : "INACTIVE"}</span></td>
+            <td>${fmtInr(c.initialPrice)} / ${fmtInr(c.renewalPrice)}</td>
+            <td>${c.maxClaims > 0 ? c.maxClaims : "Unlimited"}</td>
+            <td>${c.successfulClaims} (${c.netSuccessfulClaims})</td>
+            <td>${c.remainingCapacity === null ? "∞" : c.remainingCapacity}</td>
+            <td>${c.totalApplications}</td>
+            <td>${c.totalPaymentAttempts}</td>
+            <td>${c.failedPayments}</td>
+            <td>${c.refundCount}</td>
+            <td>${c.conversionRate}%</td>
+            <td>${fmtDate(c.expiresAt)}</td>
+            <td>
+              <button class="secondary" onclick="toggleCoupon('${c.code}', ${!c.isActive})">${c.isActive ? "Deactivate" : "Activate"}</button>
+            </td>
+          `;
+          tbody.appendChild(tr);
+        }
+        await loadRedemptions();
+      } catch (e) {
+        if (e.status === 403) {
+          $("loginScreen").classList.add("hidden");
+          $("dashboardMain").classList.add("hidden");
+          $("unauthorizedScreen").classList.remove("hidden");
+          $("unauthDetails").textContent = `Signed in as ${currentUser.email || currentUser.uid} (UID: ${currentUser.uid}), which is not in the server-side ADMIN_UIDS allowlist.`;
+        } else {
+          showError(e.message);
+        }
+      }
+    }
+
+    function buildRedemptionQuery() {
+      const p = new URLSearchParams();
+      if ($("filterSearch").value.trim()) p.set("search", $("filterSearch").value.trim());
+      if ($("filterCoupon").value.trim()) p.set("couponCode", $("filterCoupon").value.trim());
+      if ($("filterStatus").value) p.set("paymentStatus", $("filterStatus").value);
+      if ($("filterStart").value) p.set("startDate", $("filterStart").value);
+      if ($("filterEnd").value) p.set("endDate", $("filterEnd").value);
+      return p.toString();
+    }
+
+    async function loadRedemptions() {
+      const q = buildRedemptionQuery();
+      const res = await apiFetch("/api/admin/redemptions" + (q ? "?" + q : ""));
+      const data = await res.json();
+      const tbody = $("redemptionsBody");
+      tbody.innerHTML = "";
+      for (const r of (data.redemptions || [])) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${r.userId}</td>
+          <td>${r.userEmail || "—"}</td>
+          <td><strong>${r.couponCode}</strong></td>
+          <td>${fmtDate(r.appliedAt)}</td>
+          <td>${fmtInr(r.discountedPrice)}</td>
+          <td><span class="badge ${r.paymentStatus}">${r.paymentStatus}</span></td>
+          <td>${r.razorpayPaymentId || "—"}</td>
+          <td>${r.refundStatus || "NONE"}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    window.toggleCoupon = async (code, nextActive) => {
+      try {
+        await apiFetch(`/api/admin/coupons/${encodeURIComponent(code)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ isActive: nextActive })
+        });
+        await loadDashboard();
+      } catch (e) { showError(e.message); }
+    };
+
+    $("googleSignInBtn").onclick = () => signInWithPopup(auth, provider).catch((e) => showError(e.message));
+    const doSignOut = () => signOut(auth).catch((e) => showError(e.message));
+    $("logoutBtn").onclick = doSignOut;
+    $("unauthSignOutBtn").onclick = doSignOut;
+
+    onAuthStateChanged(auth, (user) => {
+      currentUser = user;
+      if (user) {
+        $("userBadge").textContent = user.email || user.uid;
+        $("userBadge").classList.remove("hidden");
+        $("logoutBtn").classList.remove("hidden");
+        loadDashboard();
+      } else {
+        $("userBadge").classList.add("hidden");
+        $("logoutBtn").classList.add("hidden");
+        $("dashboardMain").classList.add("hidden");
+        $("unauthorizedScreen").classList.add("hidden");
+        $("loginScreen").classList.remove("hidden");
+        showError("");
+      }
+    });
+
+    $("applyFiltersBtn").onclick = () => loadRedemptions().catch((e) => showError(e.message));
+    $("exportCsvBtn").onclick = async () => {
+      try {
+        const q = buildRedemptionQuery();
+        const res = await apiFetch("/api/admin/redemptions?" + (q ? q + "&" : "") + "format=csv");
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = "coupon_redemptions.csv"; a.click();
+        URL.revokeObjectURL(url);
+      } catch (e) { showError(e.message); }
+    };
+
+    const dialog = $("couponDialog");
+    $("newCouponBtn").onclick = () => { $("couponForm").reset(); dialog.showModal(); };
+    $("cancelDialogBtn").onclick = () => dialog.close();
+    $("couponForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const payload = {
+        code: fd.get("code"),
+        description: fd.get("description"),
+        initialPrice: Number(fd.get("initialPrice")),
+        renewalPrice: Number(fd.get("renewalPrice")),
+        maxClaims: Number(fd.get("maxClaims")),
+        perUserLimit: Number(fd.get("perUserLimit")),
+        isActive: fd.get("isActive") === "on",
+        expiresAt: fd.get("expiresAt") ? new Date(fd.get("expiresAt")).toISOString() : null
+      };
+      try {
+        await apiFetch("/api/admin/coupons", { method: "POST", body: JSON.stringify(payload) });
+        dialog.close();
+        await loadDashboard();
+      } catch (err) { showError(err.message); }
+    };
+  </script>
+</body>
+</html>

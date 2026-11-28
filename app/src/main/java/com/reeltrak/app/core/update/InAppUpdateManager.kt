@@ -35,8 +35,10 @@ import javax.inject.Singleton
  *
  * Requirements enforced:
  * - Google Play is the sole source of truth for version detection (NO Firebase/Remote Config).
- * - Mandatory Immediate Update flow (AppUpdateType.IMMEDIATE).
- * - Lock state (UPDATE_REQUIRED / UPDATE_FAILED) cannot be bypassed by cancellation or failure.
+ * - F-012: only updates with Play `updatePriority() >= 4` are mandatory (see [AppUpdatePolicy]).
+ *   Normal updates are UPDATE_AVAILABLE: the app stays usable and counting continues.
+ * - A mandatory lock (UPDATE_REQUIRED / UPDATE_FAILED) cannot be bypassed by cancellation or
+ *   failure; cancelling a non-mandatory flow leaves the app unlocked.
  * - Resumes DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS upon onResume / foreground transition.
  * - Safe handling of sideloaded / debug development builds without false crashes.
  */
@@ -55,9 +57,19 @@ class InAppUpdateManager @Inject constructor(
     private val _updateStatus = MutableStateFlow(AppUpdateStatus.UPDATE_NOT_REQUIRED)
     val updateStatus: StateFlow<AppUpdateStatus> = _updateStatus.asStateFlow()
 
+    /** True only for a mandatory (priority >= 4) update: the full-app lock. (F-012) */
     val isUpdateRequired: StateFlow<Boolean> = _updateStatus
-        .map { it == AppUpdateStatus.UPDATE_REQUIRED || it == AppUpdateStatus.UPDATE_FAILED || it == AppUpdateStatus.UPDATE_IN_PROGRESS }
+        .map { AppUpdatePolicy.isAppLocked(it) }
         .stateIn(scope, SharingStarted.Eagerly, false)
+
+    /** True for any pending update, mandatory or not: drives the overlay "UPDATE" label. */
+    val isUpdateAvailable: StateFlow<Boolean> = _updateStatus
+        .map { AppUpdatePolicy.isUpdatePending(it) }
+        .stateIn(scope, SharingStarted.Eagerly, false)
+
+    /** Whether the most recently launched Play update flow was for a mandatory update. */
+    @Volatile
+    private var activeFlowMandatory: Boolean = false
 
     val currentInstalledVersionCode: Long = try {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
@@ -104,27 +116,17 @@ class InAppUpdateManager @Inject constructor(
 
                 val availability = info.updateAvailability()
                 val isImmediateAllowed = info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
+                val priority = info.updatePriority()
 
-                Log.d(TAG, "Play updateAvailability: $availability, isImmediateAllowed: $isImmediateAllowed, availableVersionCode: ${info.availableVersionCode()}, installedVersionCode: $currentInstalledVersionCode")
+                Log.d(TAG, "Play updateAvailability: $availability, isImmediateAllowed: $isImmediateAllowed, updatePriority: $priority, availableVersionCode: ${info.availableVersionCode()}, installedVersionCode: $currentInstalledVersionCode")
 
-                when {
-                    availability == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS -> {
-                        _updateStatus.value = AppUpdateStatus.UPDATE_IN_PROGRESS
-                    }
-                    availability == UpdateAvailability.UPDATE_AVAILABLE && isImmediateAllowed -> {
-                        _updateStatus.value = AppUpdateStatus.UPDATE_REQUIRED
-                    }
-                    availability == UpdateAvailability.UPDATE_NOT_AVAILABLE -> {
-                        // Update successfully completed or no update available
-                        _updateStatus.value = AppUpdateStatus.UPDATE_NOT_REQUIRED
-                    }
-                    else -> {
-                        // If we were previously locked, remain locked until Play confirms UPDATE_NOT_AVAILABLE
-                        if (_updateStatus.value != AppUpdateStatus.UPDATE_REQUIRED && _updateStatus.value != AppUpdateStatus.UPDATE_FAILED) {
-                            _updateStatus.value = AppUpdateStatus.UPDATE_NOT_REQUIRED
-                        }
-                    }
-                }
+                // F-012: only updatePriority >= 4 locks the app; other updates are non-blocking.
+                _updateStatus.value = AppUpdatePolicy.resolveStatus(
+                    availability = availability,
+                    isImmediateAllowed = isImmediateAllowed,
+                    updatePriority = priority,
+                    current = _updateStatus.value
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to query Google Play AppUpdateInfo: ${e.message}")
                 // Development / debug safety:
@@ -150,56 +152,59 @@ class InAppUpdateManager @Inject constructor(
                 checkForUpdate(force = true)
                 val refreshed = cachedAppUpdateInfo
                 if (refreshed != null && refreshed.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)) {
+                    val mandatory = isMandatory(refreshed)
                     val options = AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build()
                     try {
+                        activeFlowMandatory = mandatory
                         appUpdateManager.startUpdateFlowForResult(refreshed, launcher, options)
-                        _updateStatus.value = AppUpdateStatus.UPDATE_IN_PROGRESS
+                        if (mandatory) _updateStatus.value = AppUpdateStatus.UPDATE_IN_PROGRESS
                     } catch (e: Exception) {
                         Log.e(TAG, "Error starting immediate update after refresh: ${e.message}", e)
-                        _updateStatus.value = AppUpdateStatus.UPDATE_FAILED
+                        _updateStatus.value = AppUpdatePolicy.statusAfterFlowResult(ActivityResult.RESULT_IN_APP_UPDATE_FAILED, mandatory)
                     }
-                } else {
+                } else if (AppUpdatePolicy.isAppLocked(_updateStatus.value)) {
+                    // Mandatory lock stays in force when the flow cannot be started.
                     _updateStatus.value = AppUpdateStatus.UPDATE_FAILED
                 }
             }
             return false
         }
 
+        val mandatory = isMandatory(info)
         return try {
             val options = AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build()
+            activeFlowMandatory = mandatory
             val launched = appUpdateManager.startUpdateFlowForResult(info, launcher, options)
-            _updateStatus.value = AppUpdateStatus.UPDATE_IN_PROGRESS
-            Log.d(TAG, "startUpdateFlowForResult result: $launched")
+            // Only a mandatory flow locks the app while in progress (F-012).
+            if (mandatory) _updateStatus.value = AppUpdateStatus.UPDATE_IN_PROGRESS
+            Log.d(TAG, "startUpdateFlowForResult result: $launched (mandatory=$mandatory)")
             launched
         } catch (e: Exception) {
             Log.e(TAG, "Error starting immediate update: ${e.message}", e)
-            _updateStatus.value = AppUpdateStatus.UPDATE_FAILED
+            _updateStatus.value = AppUpdatePolicy.statusAfterFlowResult(ActivityResult.RESULT_IN_APP_UPDATE_FAILED, mandatory)
             false
         }
     }
+
+    private fun isMandatory(info: AppUpdateInfo): Boolean =
+        AppUpdatePolicy.isMandatory(info.updatePriority(), info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)) ||
+            AppUpdatePolicy.isAppLocked(_updateStatus.value)
 
     /**
      * Handles Activity Result from the Google Play In-App Update flow.
      */
     fun handleActivityResult(resultCode: Int) {
-        Log.d(TAG, "handleActivityResult with resultCode: $resultCode")
-        when (resultCode) {
-            Activity.RESULT_OK -> {
-                Log.i(TAG, "Update flow finished with RESULT_OK. Play Store will restart the application.")
-            }
-            Activity.RESULT_CANCELED -> {
-                Log.w(TAG, "Update cancelled by user (RESULT_CANCELED). Enforcing mandatory update lock.")
-                _updateStatus.value = AppUpdateStatus.UPDATE_FAILED
-            }
-            ActivityResult.RESULT_IN_APP_UPDATE_FAILED -> {
-                Log.e(TAG, "Update flow failed (RESULT_IN_APP_UPDATE_FAILED). Enforcing mandatory update lock.")
-                _updateStatus.value = AppUpdateStatus.UPDATE_FAILED
-            }
-            else -> {
-                Log.w(TAG, "Update flow returned unexpected resultCode ($resultCode). Enforcing mandatory update lock.")
-                _updateStatus.value = AppUpdateStatus.UPDATE_FAILED
-            }
+        val mandatory = activeFlowMandatory
+        Log.d(TAG, "handleActivityResult with resultCode: $resultCode (mandatory=$mandatory)")
+        if (resultCode == Activity.RESULT_OK) {
+            Log.i(TAG, "Update flow finished with RESULT_OK. Play Store will restart the application.")
+        } else if (mandatory) {
+            Log.w(TAG, "Mandatory update flow not completed (resultCode=$resultCode). Keeping update lock.")
+        } else {
+            Log.i(TAG, "Optional update flow not completed (resultCode=$resultCode). App stays unlocked.")
         }
+        // F-012: only a mandatory flow stays locked after cancel/failure.
+        _updateStatus.value = AppUpdatePolicy.statusAfterFlowResult(resultCode, mandatory)
     }
 
     /**
@@ -210,22 +215,37 @@ class InAppUpdateManager @Inject constructor(
         launcher: ActivityResultLauncher<IntentSenderRequest>
     ) {
         scope.launch {
-            try {
-                val info = appUpdateManager.requestAppUpdateInfo()
-                cachedAppUpdateInfo = info
-                if (info.updateAvailability() == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS) {
-                    Log.i(TAG, "DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS detected on resume. Resuming immediate update.")
-                    _updateStatus.value = AppUpdateStatus.UPDATE_IN_PROGRESS
-                    val options = AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build()
-                    appUpdateManager.startUpdateFlowForResult(info, launcher, options)
-                } else if (info.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE 
-                           && info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)) {
-                    _updateStatus.value = AppUpdateStatus.UPDATE_REQUIRED
-                } else if (info.updateAvailability() == UpdateAvailability.UPDATE_NOT_AVAILABLE) {
-                    _updateStatus.value = AppUpdateStatus.UPDATE_NOT_REQUIRED
+            updateCheckMutex.withLock {
+                val currentElapsed = android.os.SystemClock.elapsedRealtime()
+                val currentStatus = _updateStatus.value
+                if (currentStatus == AppUpdateStatus.UPDATE_NOT_REQUIRED &&
+                    lastUpdateCheckTimestampMs > 0L &&
+                    (currentElapsed - lastUpdateCheckTimestampMs) < UPDATE_CHECK_COOLDOWN_MS
+                ) {
+                    return@withLock
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Error during resume update check: ${e.message}")
+                try {
+                    val info = appUpdateManager.requestAppUpdateInfo()
+                    lastUpdateCheckTimestampMs = android.os.SystemClock.elapsedRealtime()
+                    cachedAppUpdateInfo = info
+                    val resolved = AppUpdatePolicy.resolveStatus(
+                        availability = info.updateAvailability(),
+                        isImmediateAllowed = info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE),
+                        updatePriority = info.updatePriority(),
+                        current = _updateStatus.value
+                    )
+                    _updateStatus.value = resolved
+                    if (info.updateAvailability() == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS) {
+                        // Play requires an in-progress IMMEDIATE flow to be resumed; it only
+                        // locks the app if it is mandatory (resolved == UPDATE_IN_PROGRESS).
+                        Log.i(TAG, "DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS detected on resume. Resuming update flow (status=$resolved).")
+                        activeFlowMandatory = resolved == AppUpdateStatus.UPDATE_IN_PROGRESS
+                        val options = AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build()
+                        appUpdateManager.startUpdateFlowForResult(info, launcher, options)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error during resume update check: ${e.message}")
+                }
             }
         }
     }

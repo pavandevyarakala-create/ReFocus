@@ -341,4 +341,42 @@ class SubscriptionCacheFreshnessRegressionTest {
             assertNull("App Check token must NEVER be attached to non-Worker host: $url", capturedHeader)
         }
     }
+
+    @Test
+    fun testSubscriptionCancellation_SendsJsonContentTypeAndHandlesPlayStore() {
+        val repoFile = findSourceFile("src/main/java/com/reeltrak/app/data/repository/SubscriptionRepositoryImpl.kt")
+        val content = repoFile.readText()
+
+        // 1. Verify cancelSubscription sends Content-Type: application/json
+        val cancelSubIndex = content.indexOf("suspend fun cancelSubscription()")
+        assertTrue("cancelSubscription method must exist", cancelSubIndex != -1)
+        val cancelMethod = content.substring(cancelSubIndex, minOf(content.length, cancelSubIndex + 1800))
+
+        assertTrue(
+            "cancelSubscription must send Content-Type: application/json header to prevent HTTP 415 Unsupported Media Type",
+            cancelMethod.contains(".header(\"Content-Type\", \"application/json\")")
+        )
+        assertTrue(
+            "cancelSubscription must use JSON_MEDIA_TYPE to prevent null contentType in RequestBody",
+            cancelMethod.contains("toRequestBody(JSON_MEDIA_TYPE)")
+        )
+        assertTrue(
+            "cancelSubscription must trigger authoritative refreshSubscription to update cancelAtPeriodEnd",
+            cancelMethod.contains("refreshSubscription(forceServer = true)")
+        )
+
+        // 2. Verify restoreSubscription sends Content-Type: application/json
+        val restoreSubIndex = content.indexOf("suspend fun restoreSubscription()")
+        assertTrue("restoreSubscription method must exist", restoreSubIndex != -1)
+        val restoreMethod = content.substring(restoreSubIndex, restoreSubIndex + 900)
+
+        assertTrue(
+            "restoreSubscription must send Content-Type: application/json header",
+            restoreMethod.contains(".header(\"Content-Type\", \"application/json\")")
+        )
+        assertTrue(
+            "restoreSubscription must use JSON_MEDIA_TYPE",
+            restoreMethod.contains("toRequestBody(JSON_MEDIA_TYPE)")
+        )
+    }
 }

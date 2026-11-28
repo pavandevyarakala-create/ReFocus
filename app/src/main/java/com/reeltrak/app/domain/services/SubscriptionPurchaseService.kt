@@ -27,10 +27,15 @@ interface SubscriptionPurchaseService {
     /**
      * Initiates the purchase/checkout flow for a chosen plan.
      */
-    suspend fun initiatePurchase(plan: SubscriptionPlan)
+    suspend fun initiatePurchase(plan: SubscriptionPlan, couponCode: String? = null)
 
     /**
      * Resets checkout state back to Idle.
      */
     fun resetCheckoutState()
+
+    /**
+     * Returns true if payment checkout, order creation, or backend verification is currently in flight.
+     */
+    fun isPaymentActive(): Boolean = false
 }

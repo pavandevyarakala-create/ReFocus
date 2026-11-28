@@ -10,6 +10,13 @@ enum class AppUpdateStatus {
     UPDATE_NOT_REQUIRED,
 
     /**
+     * Google Play reports a normal-priority update. The app stays fully usable
+     * and reel counting continues; the floating counter shows "UPDATE" as a
+     * non-blocking nudge. (F-012)
+     */
+    UPDATE_AVAILABLE,
+
+    /**
      * Google Play confirmed a mandatory update is available. App access is locked.
      */
     UPDATE_REQUIRED,

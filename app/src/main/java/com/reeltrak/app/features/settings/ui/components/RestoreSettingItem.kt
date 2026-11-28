@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,17 +88,28 @@ fun RestoreSettingItem(
                         is RestoreUiState.Success -> {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = colors.accentLime.copy(alpha = 0.15f),
-                                contentColor = colors.accentLime
+                                color = colors.accentSoft,
+                                contentColor = colors.accentText
                             ) {
-                                Text(
-                                    text = "✓ Restored",
-                                    style = ReFocusTheme.Typography.Metadata.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 12.sp
-                                    ),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Check,
+                                        contentDescription = null,
+                                        tint = colors.accentText,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Restored",
+                                        style = ReFocusTheme.Typography.Metadata.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                    )
+                                }
                             }
                         }
                         is RestoreUiState.LimitExceeded -> {

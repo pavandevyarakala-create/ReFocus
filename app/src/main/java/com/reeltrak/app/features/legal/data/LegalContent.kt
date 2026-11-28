@@ -2,7 +2,7 @@ package com.reeltrak.app.features.legal.data
 
 /**
  * Centralized in-app source of truth for Legal and Privacy documents.
- * Accurately reflects the production architecture of Re:Focus by FOCRAMEX.
+ * Accurately reflects the production architecture of Ticks by FOCRAMEX.
  */
 object LegalContent {
     const val LAST_UPDATED = "October 2026"
@@ -16,7 +16,7 @@ object LegalContent {
     val privacyPolicySections = listOf(
         LegalSection(
             title = "1. Overview & Privacy Philosophy",
-            content = "Re:Focus by FOCRAMEX is built on a privacy-by-design foundation. We believe that tracking your digital habits and overcoming short-form video distraction should empower you without compromising your personal privacy. This Privacy Policy transparently explains what data we collect, why we collect it, how it is handled, and your rights regarding your information."
+            content = "Ticks by FOCRAMEX is built on a privacy-by-design foundation. We believe that tracking your digital habits and overcoming short-form video distraction should empower you without compromising your personal privacy. This Privacy Policy transparently explains what data we collect, why we collect it, how it is handled, and your rights regarding your information."
         ),
         LegalSection(
             title = "2. Information We Collect",
@@ -29,11 +29,11 @@ object LegalContent {
         ),
         LegalSection(
             title = "3. Android Permissions & Why They Are Required",
-            content = "Re:Focus requests specific Android permissions strictly to deliver its core digital wellbeing functionality:",
+            content = "Ticks requests specific Android permissions strictly to deliver its core digital wellbeing functionality:",
             bullets = listOf(
-                "Accessibility Service (BIND_ACCESSIBILITY_SERVICE): Required to detect when supported short-form video feeds (Instagram Reels and YouTube Shorts) are actively playing and count swipe transitions. All video detection and view inspection occur strictly in real-time on your device. When Strict Mode is enabled by you, the service triggers the standard system Back action (GLOBAL_ACTION_BACK) to exit target apps once limits are exceeded. Re:Focus NEVER reads or captures personal messages, keystrokes, passwords, contacts, or unrelated applications.",
+                "Accessibility Service (BIND_ACCESSIBILITY_SERVICE): Required to detect when supported short-form video feeds (Instagram Reels and YouTube Shorts) are actively playing and count swipe transitions. All video detection and view inspection occur strictly in real-time on your device. When Strict Mode is enabled by you, the service triggers the standard system Back action (GLOBAL_ACTION_BACK) to exit target apps once limits are exceeded. Ticks NEVER reads or captures personal messages, keystrokes, passwords, contacts, or unrelated applications.",
                 "Display Over Other Apps (SYSTEM_ALERT_WINDOW): Required to render the floating reel counter bubble directly over supported video apps, enabling real-time awareness without switching screens.",
-                "Notifications (POST_NOTIFICATIONS): On Android 13+, allows Re:Focus to deliver daily limit warnings (such as 80% and 100% threshold alerts) and habit streak updates. This permission is optional.",
+                "Notifications (POST_NOTIFICATIONS): On Android 13+, allows Ticks to deliver daily limit warnings (such as 80% and 100% threshold alerts) and habit streak updates. This permission is optional.",
                 "Internet Access (INTERNET): Required to authenticate your Google session, securely synchronize daily summary metrics and subscription entitlement, and communicate with our backend API."
             )
         ),
@@ -50,7 +50,7 @@ object LegalContent {
         ),
         LegalSection(
             title = "5. Data Storage & Cloud Synchronization",
-            content = "Re:Focus maintains a clear separation between local device data and synchronized cloud data:",
+            content = "Ticks maintains a clear separation between local device data and synchronized cloud data:",
             bullets = listOf(
                 "Local On-Device Storage: Detailed second-by-second session records (exact start/end timestamps, app names, and individual reel scroll events) and local preferences are stored locally on your device in a sandboxed SQLite database (Android Room) and Jetpack DataStore.",
                 "Cloud Synchronization: When signed into your account with an active subscription or trial, daily aggregated summaries (date, total reels count, daily goal, strict mode state), your user profile, and subscription status are synchronized with Google Cloud Firestore under your private user document (/users/{userId}).",
@@ -63,15 +63,14 @@ object LegalContent {
             bullets = listOf(
                 "Google Identity & Firebase Authentication: Manages secure Google Sign-In and session tokens.",
                 "Google Cloud Firestore: Cloud database hosting user profile documents, daily aggregated metrics, and subscription status under strict owner-only access rules.",
-                "Google Play Integrity & Firebase App Check: Provides device attestation to ensure only authentic Re:Focus installations access backend APIs.",
-                "Google Play Billing: Facilitates secure processing of digital subscriptions and in-app purchases through your Google account.",
+                "Google Play Integrity & Firebase App Check: Provides device attestation to ensure only authentic Ticks installations access backend APIs.",
                 "Cloudflare Workers: Edge API infrastructure hosting server-authoritative time, subscription verification, and account deletion workflows.",
-                "Razorpay: Secure payment gateway processing recurring monthly subscriptions via UPI and cards where applicable. Re:Focus NEVER handles, processes, or stores your credit/debit card numbers, UPI PINs, or banking credentials."
+                "Razorpay: Secure payment gateway processing recurring monthly subscriptions via UPI and cards where applicable. Ticks NEVER handles, processes, or stores your credit/debit card numbers, UPI PINs, or banking credentials."
             )
         ),
         LegalSection(
             title = "7. Subscriptions & Payment Processing",
-            content = "Re:Focus offers an optional 7-day free trial where applicable, followed by a recurring monthly subscription priced at ₹79/month. Subscriptions and digital purchases are billed through Google Play Billing (and where applicable under India User Choice Billing, alternative payment options such as Razorpay). Payments are securely handled by Google Play and Razorpay. Re:Focus NEVER handles, processes, or stores your credit/debit card numbers, UPI PINs, or banking credentials. You can cancel your subscription at any time via Google Play Subscriptions or directly within app Settings. Upon cancellation, your access remains active until the end of the current billing cycle."
+            content = "Ticks offers an initial 7-day introductory access period for an immediate upfront charge of ₹2, followed by recurring billing. Standard subscriptions are priced at ₹39/month or ₹349/year. With an applicable promotional coupon, monthly subscriptions are ₹19/month for the first 3 billing cycles (then ₹29/month), and yearly subscriptions are ₹249/year. Subscriptions are billed via recurring AutoPay processed securely through Razorpay. Ticks NEVER handles, processes, or stores your credit/debit card numbers, UPI PINs, or banking credentials. You can cancel your subscription at any time directly within app Settings. Upon cancellation, your access remains active until the end of the current billing cycle."
         ),
         LegalSection(
             title = "8. Data Retention & Account Deletion",
@@ -96,7 +95,7 @@ object LegalContent {
         ),
         LegalSection(
             title = "10. Children's Privacy",
-            content = "Re:Focus is not directed toward children under 13 years of age (or the applicable minimum legal age in your jurisdiction). We do not knowingly collect personal information from children. If you become aware that a child has provided us with personal data without parental consent, please contact us immediately so we can remove the data."
+            content = "Ticks is not directed toward children under 13 years of age (or the applicable minimum legal age in your jurisdiction). We do not knowingly collect personal information from children. If you become aware that a child has provided us with personal data without parental consent, please contact us immediately so we can remove the data."
         ),
         LegalSection(
             title = "11. Your Rights & Options",
@@ -115,11 +114,11 @@ object LegalContent {
     val termsAndConditionsSections = listOf(
         LegalSection(
             title = "1. Acceptance of Terms",
-            content = "By downloading, installing, or using the Re:Focus Android application, you agree to be bound by these Terms and Conditions. These terms constitute a legally binding agreement between you and FOCRAMEX. If you do not agree with any part of these terms, you must not download, install, or use the application."
+            content = "By downloading, installing, or using the Ticks Android application, you agree to be bound by these Terms and Conditions. These terms constitute a legally binding agreement between you and FOCRAMEX. If you do not agree with any part of these terms, you must not download, install, or use the application."
         ),
         LegalSection(
             title = "2. Description of Service & Core Mechanics",
-            content = "Re:Focus is a digital wellbeing and habit-tracking tool designed to help you monitor and regulate your viewing of short-form video platforms (including Instagram Reels and YouTube Shorts).",
+            content = "Ticks is a digital wellbeing and habit-tracking tool designed to help you monitor and regulate your viewing of short-form video platforms (including Instagram Reels and YouTube Shorts).",
             bullets = listOf(
                 "Daily Limits & Skull Days: You configure your daily reel viewing limits. Exceeding your configured limit triggers a 'Skull Day', resetting your Current Streak to zero.",
                 "Discipline Levels: Your discipline tier (Seedling through Legend) is determined by your Longest Streak and will never decrease due to a Skull Day.",
@@ -129,14 +128,15 @@ object LegalContent {
         ),
         LegalSection(
             title = "3. User Accounts & Responsibilities",
-            content = "To use Re:Focus, you must sign in with a valid Google account. You are responsible for maintaining the security of your account and device. You agree not to attempt to reverse-engineer, decompile, tamper with security controls, or abuse the service or its backend infrastructure. FOCRAMEX reserves the right to suspend or restrict accounts that violate these terms."
+            content = "To use Ticks, you must sign in with a valid Google account. You are responsible for maintaining the security of your account and device. You agree not to attempt to reverse-engineer, decompile, tamper with security controls, or abuse the service or its backend infrastructure. FOCRAMEX reserves the right to suspend or restrict accounts that violate these terms."
         ),
         LegalSection(
-            title = "4. Subscriptions, Free Trials & Billing",
-            content = "Re:Focus offers premium features through an optional recurring subscription:",
+            title = "4. Subscriptions, Introductory Access & Billing",
+            content = "Ticks offers premium features through an introductory period and recurring subscription:",
             bullets = listOf(
-                "Pricing: Re:Focus Premium is priced at ₹79/month.",
-                "Free Trial: Eligible new accounts may receive an initial 7-day free trial. You will not be charged if you cancel before the trial period expires.",
+                "Introductory Period: An upfront authorization charge of ₹2 grants full premium access for 7 days. This is an immediate charge, not a free authorization.",
+                "Pricing: Standard subscriptions are ₹39/month or ₹349/year. Promotional subscriptions with an active coupon code are ₹19/month for the first 3 monthly billing cycles (renewing at ₹29/month thereafter), or ₹249/year.",
+                "Automatic Recurring Billing: After the 7-day introductory period, your chosen plan auto-renews at the stated recurring price via UPI AutoPay or recurring card payment.",
                 "Payment Processing: All payments, UPI autopay mandates, and card transactions are processed securely through Razorpay. FOCRAMEX does not store or process your banking or card credentials.",
                 "Cancellation: You can cancel your recurring subscription at any time directly in app Settings. Upon cancellation, your premium access will remain active until the end of the current paid billing period with no further charges.",
                 "Refunds: Subscription fees are non-refundable except as required by applicable consumer protection laws."
@@ -144,15 +144,15 @@ object LegalContent {
         ),
         LegalSection(
             title = "5. Required Android Permissions",
-            content = "Re:Focus requires the Android Accessibility Service and 'Display over other apps' permissions to detect short-form video playback and render the live floating counter. You acknowledge that revoking or disabling these permissions prevents the application from detecting video feeds and providing habit tracking functionality."
+            content = "Ticks requires the Android Accessibility Service and 'Display over other apps' permissions to detect short-form video playback and render the live floating counter. You acknowledge that revoking or disabling these permissions prevents the application from detecting video feeds and providing habit tracking functionality."
         ),
         LegalSection(
             title = "6. Intellectual Property",
-            content = "All software, trademarks, logos, UI designs, animations, and branding elements associated with Re:Focus and FOCRAMEX are the exclusive intellectual property of FOCRAMEX. You are granted a limited, personal, non-exclusive, non-transferable license to use the app for personal, non-commercial use."
+            content = "All software, trademarks, logos, UI designs, animations, and branding elements associated with Ticks and FOCRAMEX are the exclusive intellectual property of FOCRAMEX. You are granted a limited, personal, non-exclusive, non-transferable license to use the app for personal, non-commercial use."
         ),
         LegalSection(
             title = "7. Disclaimer of Warranties",
-            content = "Re:Focus is provided on an 'AS IS' and 'AS AVAILABLE' basis without warranties of any kind, whether express or implied. While we strive for accuracy, FOCRAMEX does not guarantee that the app will be uninterrupted or error-free. Video detection depends on third-party platform view structures; updates to Instagram or YouTube may temporarily affect detection until compatibility updates are published."
+            content = "Ticks is provided on an 'AS IS' and 'AS AVAILABLE' basis without warranties of any kind, whether express or implied. While we strive for accuracy, FOCRAMEX does not guarantee that the app will be uninterrupted or error-free. Video detection depends on third-party platform view structures; updates to Instagram or YouTube may temporarily affect detection until compatibility updates are published."
         ),
         LegalSection(
             title = "8. Limitation of Liability",
@@ -164,11 +164,11 @@ object LegalContent {
         ),
         LegalSection(
             title = "10. Governing Law & Jurisdiction",
-            content = "These Terms and Conditions shall be governed by, construed, and enforced in accordance with the laws of the Republic of India. Any legal dispute, controversy, or claim arising out of or relating to these terms or your use of Re:Focus shall be subject to the exclusive jurisdiction of the competent courts of India."
+            content = "These Terms and Conditions shall be governed by, construed, and enforced in accordance with the laws of the Republic of India. Any legal dispute, controversy, or claim arising out of or relating to these terms or your use of Ticks shall be subject to the exclusive jurisdiction of the competent courts of India."
         ),
         LegalSection(
             title = "11. Changes to Terms",
-            content = "We reserve the right to modify or replace these Terms and Conditions at any time. Updated terms will be posted within the application and on our companion website. Continued use of Re:Focus after modifications become effective constitutes acceptance of the new terms."
+            content = "We reserve the right to modify or replace these Terms and Conditions at any time. Updated terms will be posted within the application and on our companion website. Continued use of Ticks after modifications become effective constitutes acceptance of the new terms."
         ),
         LegalSection(
             title = "12. Contact Information",

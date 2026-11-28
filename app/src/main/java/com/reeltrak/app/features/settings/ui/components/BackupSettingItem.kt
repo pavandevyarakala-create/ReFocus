@@ -25,7 +25,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
- * Clean, restrained Backup Setting Item for entitled Re:Focus users.
+ * Clean, restrained Backup Setting Item for entitled Ticks users.
  *
  * Visual principles:
  * - Seamlessly integrates inside SettingsGroupContainer via SettingsItemRow
@@ -79,10 +79,10 @@ fun BackupSettingItem(
             } else if (lastBackupTimeMs > 0L) {
                 formatLastBackupTimestamp(lastBackupTimeMs)
             } else {
-                "Keep your Re:Focus data safe"
+                "Keep your Ticks data safe"
             }
         }
-        else -> "Keep your Re:Focus data safe"
+        else -> "Keep your Ticks data safe"
     }
 
     SettingsItemRow(
@@ -221,7 +221,7 @@ private fun formatLastBackupTimestamp(timestampMs: Long): String {
             }
         }
     } catch (_: Exception) {
-        "Keep your Re:Focus data safe"
+        "Keep your Ticks data safe"
     }
 }
 

@@ -14,16 +14,16 @@ import androidx.compose.ui.unit.dp
 import com.reeltrak.app.core.ui.theme.ReFocusTheme
 
 /**
- * Re:Focus Floating Persistent Top Bar.
+ * Ticks Floating Persistent Top Bar.
  *
  * Implements a persistent top-level UI surface:
  *
  * ┌────────────────────────────────────────┐
- * │  Dashboard                    Re:Focus │
+ * │  Dashboard                    Ticks │
  * └────────────────────────────────────────┘
  *
  * LEFT  = Current page name
- * RIGHT = Re:Focus brand name
+ * RIGHT = Ticks brand name
  *
  * Principles:
  * - Floating surface above the page (does not touch screen edges)
@@ -35,7 +35,7 @@ import com.reeltrak.app.core.ui.theme.ReFocusTheme
 fun ReFocusTopBar(
     title: String,
     modifier: Modifier = Modifier,
-    brandName: String = "Re:Focus",
+    brandName: String = "ticks",
     subtitle: String? = null,
     onProfileClick: (() -> Unit)? = null,
     profilePictureUri: String? = null,
@@ -74,7 +74,7 @@ fun ReFocusTopBar(
                 )
             )
 
-            // RIGHT: Re:Focus Brand Name with Signature Lime Dot
+            // RIGHT: Ticks Brand Name with Signature Lime Dot
             Row(
                 verticalAlignment = Alignment.CenterVertically
             ) {

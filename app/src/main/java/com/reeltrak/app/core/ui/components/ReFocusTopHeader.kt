@@ -11,7 +11,7 @@ fun ReFocusTopHeader(
     title: String,
     subtitle: String? = null,
     modifier: Modifier = Modifier,
-    brandText: String = "Re:Focus",
+    brandText: String = "Ticks",
     action: (@Composable () -> Unit)? = null
 ) {
     ReFocusTopBar(

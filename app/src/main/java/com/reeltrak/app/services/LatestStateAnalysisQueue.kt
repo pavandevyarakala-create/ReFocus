@@ -17,9 +17,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class LatestStateAnalysisQueue<T : Any>(
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val minimumIntervalMs: Long = 0L,
+    private val timeProvider: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val retryDelayMs: Long = 100L,
     private val onFailure: (Throwable?) -> Unit = {},
     private val recoveryDelay: suspend (Long) -> Unit = { delay(it) },
+    private val merge: ((pending: T, incoming: T) -> T)? = null,
     private val analyze: suspend (T) -> Boolean
 ) {
     private val triggers = Channel<T>(Channel.CONFLATED)
@@ -46,7 +49,13 @@ internal class LatestStateAnalysisQueue<T : Any>(
     fun request(trigger: T): Boolean {
         synchronized(lock) {
             if (closed) return false
-            val sent = triggers.trySend(trigger).isSuccess
+            val resolved = if (merge != null) {
+                val pending = triggers.tryReceive().getOrNull()
+                if (pending != null) merge.invoke(pending, trigger) else trigger
+            } else {
+                trigger
+            }
+            val sent = triggers.trySend(resolved).isSuccess
             if (sent) {
                 recoveryJob?.cancel()
                 recoveryJob = null
@@ -81,8 +90,16 @@ internal class LatestStateAnalysisQueue<T : Any>(
 
         val nextWorker = scope.launch(dispatcher) {
             var inFlightTrigger: T? = null
+            var lastAnalysisStartMs = 0L
             try {
                 for (trigger in triggers) {
+                    val now = timeProvider()
+                    val elapsed = now - lastAnalysisStartMs
+                    val throttleDelay = (minimumIntervalMs - elapsed).coerceAtLeast(0L)
+                    if (throttleDelay > 0L) {
+                        delay(throttleDelay)
+                    }
+                    lastAnalysisStartMs = timeProvider()
                     inFlightTrigger = trigger
                     analyzeWithOneRetry(trigger)
                     inFlightTrigger = null
@@ -152,7 +169,12 @@ internal class LatestStateAnalysisQueue<T : Any>(
             if (closed || !scope.isActive) return
             // Requests use the same lock, so a newer queued event wins over the canceled in-flight one.
             val latestPending = triggers.tryReceive().getOrNull()
-            triggers.trySend(latestPending ?: trigger)
+            val resolved = if (latestPending != null && merge != null) {
+                merge.invoke(trigger, latestPending)
+            } else {
+                latestPending ?: trigger
+            }
+            triggers.trySend(resolved)
         }
     }
 

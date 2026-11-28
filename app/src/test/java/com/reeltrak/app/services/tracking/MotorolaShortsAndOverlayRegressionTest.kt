@@ -13,10 +13,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class MotorolaShortsAndOverlayRegressionTest {
 
     private fun shortSnapshot(

@@ -73,6 +73,9 @@ open class AppIntegrityManager @Inject constructor(
     private var cachedIntegrityDigest: String? = null
 
     @Volatile
+    private var cachedIntegrityValid: Boolean? = null
+
+    @Volatile
     private var cachedTamperDetails: String? = null
 
     /**
@@ -80,6 +83,7 @@ open class AppIntegrityManager @Inject constructor(
      */
     fun resetCache() {
         cachedIntegrityDigest = null
+        cachedIntegrityValid = null
         cachedTamperDetails = null
     }
 
@@ -113,11 +117,17 @@ open class AppIntegrityManager @Inject constructor(
      * Fails closed to false on any mismatch or empty certificate.
      */
     open fun isAppIntegrityValid(): Boolean {
+        val hasTestOverrides = packageOverrideForTest != null || certSha256OverrideForTest != null || enforceReleaseChecksForTest
+        if (!hasTestOverrides) {
+            cachedIntegrityValid?.let { return it }
+        }
+
         val isDebug = BuildConfig.DEBUG && !enforceReleaseChecksForTest
         if (context == null && !enforceReleaseChecksForTest) {
             return true
         }
         if (isDebug && !enforceReleaseChecksForTest) {
+            if (!hasTestOverrides) cachedIntegrityValid = true
             return true
         }
 
@@ -128,6 +138,7 @@ open class AppIntegrityManager @Inject constructor(
         if (!constantTimeEquals(currentPackage, EXPECTED_PACKAGE_NAME)) {
             cachedTamperDetails = "Package name mismatch: $currentPackage != $EXPECTED_PACKAGE_NAME"
             Log.e(TAG, cachedTamperDetails ?: "")
+            if (!hasTestOverrides) cachedIntegrityValid = false
             return false
         }
 
@@ -136,6 +147,7 @@ open class AppIntegrityManager @Inject constructor(
         if (certSha256.isBlank() || certSha256 == "TAMPERED_EMPTY_CERTIFICATE") {
             cachedTamperDetails = "Invalid or empty signing certificate"
             Log.e(TAG, cachedTamperDetails ?: "")
+            if (!hasTestOverrides) cachedIntegrityValid = false
             return false
         }
 
@@ -146,9 +158,11 @@ open class AppIntegrityManager @Inject constructor(
         if (!isRecognizedCert) {
             cachedTamperDetails = "Signing certificate mismatch: $certSha256 is not a recognized release certificate"
             Log.e(TAG, cachedTamperDetails ?: "")
+            if (!hasTestOverrides) cachedIntegrityValid = false
             return false
         }
 
+        if (!hasTestOverrides) cachedIntegrityValid = true
         return true
     }
 

@@ -1,6 +1,7 @@
 package com.reeltrak.app.domain.repository
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 interface PreferencesRepository {
     val dailyIntent: Flow<Int>
@@ -10,6 +11,8 @@ interface PreferencesRepository {
     val lastStrictModeOffDate: Flow<String?>
     val isDailyLimitLocked: Flow<Boolean>
     val lastLockEpochDay: Flow<Long>
+    val isDailyLimitEnabled: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(true)
+    val isStrictModeAutoDailyEnabled: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(true)
 
     val defaultDailyLimit: Flow<Int>
     val lastLimitChangeDate: Flow<Long>
@@ -36,6 +39,14 @@ interface PreferencesRepository {
     suspend fun setDefaultDailyLimitForScope(accountScope: String, limit: Int) {
         setDefaultDailyLimit(limit)
     }
+    suspend fun setDailyLimitEnabled(enabled: Boolean) {}
+    suspend fun setDailyLimitEnabledForScope(accountScope: String, enabled: Boolean) {
+        setDailyLimitEnabled(enabled)
+    }
+    suspend fun setStrictModeAutoDailyEnabled(enabled: Boolean) {}
+    suspend fun setStrictModeAutoDailyEnabledForScope(accountScope: String, enabled: Boolean) {
+        setStrictModeAutoDailyEnabled(enabled)
+    }
     suspend fun setLastLimitChangeDate(date: Long)
     suspend fun setLastDailySummaryDate(date: Long)
     
@@ -52,6 +63,31 @@ interface PreferencesRepository {
     val counterThemeMode: Flow<com.reeltrak.app.domain.models.ThemeMode>
     suspend fun setCounterThemeMode(mode: com.reeltrak.app.domain.models.ThemeMode)
 
+    val counterAppearance: Flow<com.reeltrak.app.domain.models.CounterAppearance>
+        get() = counterThemeMode.map { if (it == com.reeltrak.app.domain.models.ThemeMode.DARK) com.reeltrak.app.domain.models.CounterAppearance.DARK else com.reeltrak.app.domain.models.CounterAppearance.LIGHT }
+    suspend fun setCounterAppearance(appearance: com.reeltrak.app.domain.models.CounterAppearance) {
+        setCounterThemeMode(if (appearance == com.reeltrak.app.domain.models.CounterAppearance.DARK) com.reeltrak.app.domain.models.ThemeMode.DARK else com.reeltrak.app.domain.models.ThemeMode.LIGHT)
+    }
+    val hasSeenStrictModeOnboarding: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(false)
+    suspend fun setHasSeenStrictModeOnboarding(hasSeen: Boolean) {}
+
+    val isStrictModeCommitted: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(false)
+    val strictModeScrollingLimitMinutes: Flow<Int> get() = kotlinx.coroutines.flow.flowOf(20)
+    val strictModeCooldownMinutes: Flow<Int> get() = kotlinx.coroutines.flow.flowOf(30)
+    suspend fun saveStrictModeCommitment(scrollingLimitMinutes: Int, cooldownMinutes: Int) {}
+    suspend fun migrateLegacyStrictModeCommitmentIfNeeded() {}
+    val waterBubbleEnabled: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(false)
+    suspend fun setWaterBubbleEnabled(enabled: Boolean) {}
+
+    val appThemeMode: Flow<com.reeltrak.app.domain.models.ThemeMode> get() = kotlinx.coroutines.flow.flowOf(com.reeltrak.app.domain.models.ThemeMode.SYSTEM)
+    suspend fun setAppThemeMode(mode: com.reeltrak.app.domain.models.ThemeMode) {}
+
+    val isInstagramTrackingEnabled: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(true)
+    suspend fun setInstagramTrackingEnabled(enabled: Boolean) {}
+
+    val isYouTubeTrackingEnabled: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(true)
+    suspend fun setYouTubeTrackingEnabled(enabled: Boolean) {}
+
     val authSession: Flow<com.reeltrak.app.core.auth.UserAuthData?>
     suspend fun saveAuthSession(userData: com.reeltrak.app.core.auth.UserAuthData)
     suspend fun clearAuthSession()
@@ -65,6 +101,12 @@ interface PreferencesRepository {
 
     val hasCompletedTour: Flow<Boolean>
     suspend fun setHasCompletedTour(completed: Boolean)
+
+    val hasCompletedOnboarding: Flow<Boolean> get() = kotlinx.coroutines.flow.flowOf(false)
+    suspend fun setHasCompletedOnboarding(completed: Boolean) {}
+
+    val onboardingStep: Flow<Int> get() = kotlinx.coroutines.flow.flowOf(0)
+    suspend fun setOnboardingStep(step: Int) {}
 
     val lastBackupTime: Flow<Long>
     suspend fun setLastBackupTime(time: Long)

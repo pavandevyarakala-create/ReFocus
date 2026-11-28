@@ -102,10 +102,14 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
         }
 
         if (pending == null && user != null && !isVerifyingOnBackend && !isCheckoutOpen) {
-            val subscriptionId = pendingRecoveryStore.load(user.uid) ?: return
-            isVerifyingOnBackend = true
-            _checkoutState.value = CheckoutState.Verifying
-            scope.launch { recoverPendingSubscription(user.uid, subscriptionId) }
+            scope.launch(Dispatchers.IO) {
+                val subscriptionId = pendingRecoveryStore.load(user.uid) ?: return@launch
+                if (!isVerifyingOnBackend && !isCheckoutOpen) {
+                    isVerifyingOnBackend = true
+                    _checkoutState.value = CheckoutState.Verifying
+                    recoverPendingSubscription(user.uid, subscriptionId)
+                }
+            }
         }
     }
 
@@ -140,9 +144,9 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
         }
     }
 
-    override suspend fun initiatePurchase(plan: SubscriptionPlan) {
+    override suspend fun initiatePurchase(plan: SubscriptionPlan, couponCode: String?) {
         val t0 = SystemClock.elapsedRealtime()
-        Log.d("SUB_PERF", "[SUB_PERF] initiatePurchase started for plan=${plan.planId}")
+        Log.d("SUB_PERF", "[SUB_PERF] initiatePurchase started for plan=${plan.planId}, coupon=$couponCode")
         purchaseMutex.withLock {
             if (isCreatingSubscription || isVerifyingOnBackend || isCheckoutOpen || pendingVerification != null) {
                 Log.d(TAG, "initiatePurchase ignored: purchase or verification already in flight")
@@ -154,10 +158,6 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
                 Log.w(TAG, "initiatePurchase called without authenticated Firebase user; aborting safely without error.")
                 return
             }
-            if (pendingRecoveryStore.load(user.uid) != null) {
-                _checkoutState.value = CheckoutState.MandatePending("A previous subscription is still being confirmed. We’ll reconcile it before starting another checkout.")
-                return
-            }
 
             val activity = currentActivity
             if (activity == null || activity.isFinishing || activity.isDestroyed) {
@@ -165,19 +165,54 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
                 return
             }
 
+            // Transition immediately for responsive tap feedback before checking pending recovery/creating order
             _checkoutState.value = CheckoutState.CreatingOrder(plan)
             isCreatingSubscription = true
             pendingOwnerUid = user.uid
 
             withContext(Dispatchers.IO) {
                 try {
+                    val pendingSubId = pendingRecoveryStore.load(user.uid)
+                    if (pendingSubId != null) {
+                        val serverStatus = checkPendingSubscriptionStatus(user, pendingSubId)
+                        when (serverStatus) {
+                            "ACTIVE" -> {
+                                pendingRecoveryStore.clear(user.uid)
+                                try { subscriptionRepository.get().refreshSubscription() } catch (_: Exception) {}
+                                isCreatingSubscription = false
+                                pendingOwnerUid = null
+                                _checkoutState.value = CheckoutState.Success("Recurring subscription is already active!")
+                                return@withContext
+                            }
+                            "AUTHENTICATED" -> {
+                                isCreatingSubscription = false
+                                pendingOwnerUid = null
+                                _checkoutState.value = CheckoutState.MandatePending("A previous subscription mandate is already authorized. We're awaiting payment confirmation.")
+                                return@withContext
+                            }
+                            "CANCELLED", "EXPIRED", "NONE", "CREATED" -> {
+                                // Safe to clear stale uncompleted/abandoned checkout and allow a fresh checkout
+                                pendingRecoveryStore.clear(user.uid)
+                            }
+                            else -> {
+                                // If network failed to reach server, do not permanently lock out if user explicitly requests checkout again
+                                Log.w(TAG, "Unable to query server status of pending subscription $pendingSubId; resetting local recovery state to permit retry.")
+                                pendingRecoveryStore.clear(user.uid)
+                            }
+                        }
+                    }
                     val tToken = SystemClock.elapsedRealtime()
                     val tokenResult = user.getIdToken(false).await()
                     val idToken = tokenResult.token ?: throw IllegalStateException("Auth token missing.")
                     Log.d("SUB_PERF", "[SUB_PERF] Firebase ID token retrieved in ${SystemClock.elapsedRealtime() - tToken}ms")
 
                     val tApi = SystemClock.elapsedRealtime()
-                    val requestPayload = JSONObject().apply { put("planId", plan.planId) }
+                    val requestPayload = JSONObject().apply {
+                        put("planId", plan.planId)
+                        if (!couponCode.isNullOrBlank()) {
+                            put("couponCode", couponCode.trim().uppercase())
+                        }
+                    }
                     val request = Request.Builder()
                         .url("$workerBaseUrl/api/create-subscription")
                         .addHeader("Authorization", "Bearer $idToken")
@@ -200,8 +235,9 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
                     val subJson = JSONObject(responseBody)
                     val subscriptionId = subJson.getString("subscriptionId")
                     val keyId = subJson.getString("keyId")
-                    val amount = subJson.optInt("amount", 7900)
+                    val amount = subJson.optInt("amount", 3900)
                     val currency = subJson.optString("currency", "INR")
+                    val isIntroductory = subJson.optBoolean("isIntroductory", false)
 
                     pendingSubscriptionId = subscriptionId
                     if (!pendingRecoveryStore.save(user.uid, subscriptionId)) {
@@ -216,7 +252,7 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
                             _checkoutState.value = CheckoutState.MandatePending("Checkout is ready to resume. Reopen this screen to continue securely.")
                             return@withContext
                         }
-                        openRazorpayCheckout(liveActivity, subscriptionId, keyId, amount, currency, user.email, user.displayName)
+                        openRazorpayCheckout(liveActivity, subscriptionId, keyId, amount, currency, user.email, user.displayName, isIntroductory)
                         Log.d("SUB_PERF", "[SUB_PERF] Razorpay Checkout launched in ${SystemClock.elapsedRealtime() - t0}ms total")
                     }
 
@@ -242,6 +278,20 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
         pendingSubscriptionId = null
         pendingOwnerUid = null
         _checkoutState.value = CheckoutState.Idle
+    }
+
+    override fun isPaymentActive(): Boolean = isPaymentOrVerificationActive()
+
+    /**
+     * Returns true if checkout, order creation, or backend verification is currently in flight.
+     * Used to prevent concurrent operations, redundant lifecycle synchronization, or premature lease refreshes.
+     */
+    fun isPaymentOrVerificationActive(): Boolean {
+        val state = _checkoutState.value
+        return isCreatingSubscription || isCheckoutOpen || isVerifyingOnBackend || pendingVerification != null ||
+                state is CheckoutState.CreatingOrder ||
+                state is CheckoutState.CheckoutInProgress ||
+                state is CheckoutState.Verifying
     }
 
     override fun onPaymentSuccess(razorpayPaymentId: String?, paymentData: PaymentData?) {
@@ -303,7 +353,10 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
         isCheckoutOpen = false
         pendingVerification = null
         if (code == Checkout.PAYMENT_CANCELED) {
-            pendingOwnerUid?.let { pendingRecoveryStore.clear(it) }
+            // Do NOT clear pendingRecoveryStore merely because the user dismissed or cancelled local checkout.
+            // In UPI flows, mandate authorization may be asynchronous or pending in an external UPI app.
+            // pendingRecoveryStore is only cleared when the server authoritatively confirms the subscription
+            // is cancelled, expired, completed, active, or no longer recoverable.
             pendingSubscriptionId = null
             pendingOwnerUid = null
         }
@@ -343,43 +396,38 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
             return
         }
 
-        val idToken = try {
-            user.getIdToken(false).await().token
-        } catch (authError: Exception) {
-            isVerifyingOnBackend = false
-            _checkoutState.value = CheckoutState.Error("Sign-in could not be refreshed. Sign in again to continue payment verification.")
-            return
-        }
-        if (idToken.isNullOrBlank()) {
-            isVerifyingOnBackend = false
-            _checkoutState.value = CheckoutState.Error("Sign-in could not be refreshed. Sign in again to continue payment verification.")
-            return
-        }
-
         try {
-            Log.d(TAG, "verifySubscriptionOnBackend Firebase ID token obtained")
-
             val verifyPayload = JSONObject().apply {
                 put("subscription_id", subscriptionId)
                 put("payment_id", paymentId)
                 put("signature", signature)
             }
 
-            val request = Request.Builder()
-                .url("$workerBaseUrl/api/verify-subscription")
-                .addHeader("Authorization", "Bearer $idToken")
-                .post(verifyPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-
             Log.d(TAG, "verifySubscriptionOnBackend HTTP REQUEST START: POST /api/verify-subscription")
             val tHttp = SystemClock.elapsedRealtime()
-            val (responseCode, responseBody) = withSubscriptionVerificationRetry(
-                execute = {
-                    httpClient.newCall(request).execute().use { response ->
-                        response.code to response.body?.string()
+            val (responseCode, responseBody) = executeVerificationWithTokenRefreshRetry(
+                getToken = { forceRefresh ->
+                    val currentUser = Firebase.auth.currentUser ?: return@executeVerificationWithTokenRefreshRetry null
+                    try {
+                        currentUser.getIdToken(forceRefresh).await().token
+                    } catch (authError: Exception) {
+                        Log.w(TAG, "getIdToken(forceRefresh=$forceRefresh) failed", authError)
+                        null
                     }
                 },
-                shouldRetry = { result -> isRetryableSubscriptionVerificationStatus(result.first) }
+                executeCall = { token ->
+                    val request = Request.Builder()
+                        .url("$workerBaseUrl/api/verify-subscription")
+                        .addHeader("Authorization", "Bearer $token")
+                        .post(verifyPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                        .build()
+                    httpClient.newCall(request).execute().use { response ->
+                        val retryAfter = parseRetryAfterSeconds(response.header("Retry-After"))
+                        Triple(response.code, response.body?.string(), retryAfter)
+                    }
+                },
+                getStatusCode = { it.first },
+                getRetryAfterSeconds = { it.third }
             )
             Log.d(TAG, "verifySubscriptionOnBackend HTTP RESPONSE: code=$responseCode")
             Log.d("SUB_PERF", "[SUB_PERF] POST /api/verify-subscription completed in ${SystemClock.elapsedRealtime() - tHttp}ms, code=$responseCode")
@@ -451,15 +499,31 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
         amount: Int,
         currency: String,
         email: String?,
-        displayName: String?
+        displayName: String?,
+        isIntroductory: Boolean = true
     ) {
         try {
             val checkout = Checkout()
             checkout.setKeyID(keyId)
+            val description = if (amount == 200) {
+                "Ticks Premium - ₹2 for 7-day trial"
+            } else if (amount == 1900) {
+                "Ticks Premium - ₹19/mo (3 Months Promo)"
+            } else if (amount == 2900) {
+                "Ticks Premium - ₹29/mo Autopay"
+            } else if (amount == 3900) {
+                "Ticks Premium - ₹39/mo Autopay"
+            } else if (amount == 24900) {
+                "Ticks Premium - ₹249/yr Autopay"
+            } else if (amount == 34900) {
+                "Ticks Premium - ₹349/yr Autopay"
+            } else {
+                "Ticks Premium Subscription"
+            }
             val checkoutOptions = JSONObject().apply {
                 put("key", keyId)
-                put("name", "Re:Focus")
-                put("description", "Re:Focus Monthly Autopay")
+                put("name", "Ticks")
+                put("description", description)
                 put("subscription_id", subscriptionId)
                 put("amount", amount)
                 put("currency", currency)
@@ -510,10 +574,12 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
             val (responseCode, responseBody) = withSubscriptionVerificationRetry(
                 execute = {
                     httpClient.newCall(request).execute().use { response ->
-                        response.code to response.body?.string()
+                        val retryAfter = parseRetryAfterSeconds(response.header("Retry-After"))
+                        Triple(response.code, response.body?.string(), retryAfter)
                     }
                 },
-                shouldRetry = { result -> isRetryableSubscriptionVerificationStatus(result.first) }
+                shouldRetry = { result -> isRetryableSubscriptionVerificationStatus(result.first) },
+                getRetryAfterSeconds = { it.third }
             )
 
             if (responseCode in 200..299 && !responseBody.isNullOrBlank()) {
@@ -555,10 +621,11 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
                                 activity,
                                 subscriptionId,
                                 keyId,
-                                result.optInt("amount", 7900),
+                                result.optInt("amount", 3900),
                                 result.optString("currency", "INR"),
                                 user.email,
-                                user.displayName
+                                user.displayName,
+                                result.optBoolean("isIntroductory", false)
                             )
                         }
                     }
@@ -599,6 +666,26 @@ class RazorpaySubscriptionPurchaseServiceImpl @Inject constructor(
             isVerifyingOnBackend = false
             Log.w(TAG, "Pending subscription recovery deferred: ${recoveryError.javaClass.simpleName}")
             _checkoutState.value = CheckoutState.MandatePending("Payment status is still being confirmed by the server. We’ll retry when you return to this screen.")
+        }
+    }
+
+    private suspend fun checkPendingSubscriptionStatus(user: com.google.firebase.auth.FirebaseUser, subscriptionId: String): String? = withContext(Dispatchers.IO) {
+        try {
+            val idToken = user.getIdToken(false).await().token ?: return@withContext null
+            val request = Request.Builder()
+                .url("$workerBaseUrl/api/restore-subscription")
+                .addHeader("Authorization", "Bearer $idToken")
+                .post(JSONObject().put("subscription_id", subscriptionId).toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext null
+                val body = response.body?.string() ?: return@withContext null
+                val obj = JSONObject(body)
+                if (obj.has("status") && !obj.isNull("status")) obj.getString("status") else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to check pending subscription status on server: ${e.message}")
+            null
         }
     }
 

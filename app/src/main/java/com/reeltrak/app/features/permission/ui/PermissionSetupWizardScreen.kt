@@ -63,9 +63,12 @@ fun PermissionSetupWizardScreen(
 
     var showAccessibilityDisclosureDialog by remember { mutableStateOf(false) }
     var showRestrictedSettingsInstructions by remember { mutableStateOf(false) }
+    var hasRequestedNotification by remember {
+        mutableStateOf(PermissionSetupManager.hasRequestedNotificationPermission(context))
+    }
 
     val isAndroid13Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    val areCoreGranted = isOverlayGranted && isAccessibilityGranted
+    val areCoreGranted = isOverlayGranted && isAccessibilityGranted && (!isAndroid13Plus || isNotificationGranted)
 
     // Fresh capability evaluation
     val performFreshCapabilityCheck = {
@@ -77,7 +80,7 @@ fun PermissionSetupWizardScreen(
         isAccessibilityGranted = accessibility
         isNotificationGranted = notification
 
-        if (overlay && accessibility) {
+        if (overlay && accessibility && (!isAndroid13Plus || notification)) {
             showRestrictedSettingsInstructions = false
             onSetupCompleted()
         }
@@ -109,6 +112,8 @@ fun PermissionSetupWizardScreen(
     val notificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
+        PermissionSetupManager.markNotificationPermissionRequested(context)
+        hasRequestedNotification = true
         performFreshCapabilityCheck()
     }
 
@@ -160,7 +165,7 @@ fun PermissionSetupWizardScreen(
 
                 // Header Title
                 Text(
-                    text = "Set up Re:Focus",
+                    text = "Set up Ticks",
                     style = MaterialTheme.typography.headlineMedium.copy(
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.5).sp
@@ -173,7 +178,7 @@ fun PermissionSetupWizardScreen(
 
                 // Header Subtitle
                 Text(
-                    text = "Allow the permissions below so Re:Focus can track your short-form video usage.",
+                    text = "A quick setup so Ticks can count your scrolls and show the floating counter.",
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -190,7 +195,7 @@ fun PermissionSetupWizardScreen(
                     PermissionItemRow(
                         icon = Icons.Default.Layers,
                         title = "Display over other apps",
-                        description = "Shows floating counter bubble over video feeds.",
+                        description = "Shows the minimal floating counter over video feeds.",
                         isGranted = isOverlayGranted,
                         onEnable = {
                             PermissionSetupManager.openOverlaySettings(context)
@@ -200,8 +205,8 @@ fun PermissionSetupWizardScreen(
                     // 2. Accessibility
                     PermissionItemRow(
                         icon = Icons.Default.AccessibilityNew,
-                        title = "Accessibility",
-                        description = "Detects Reels and Shorts to count video transitions.",
+                        title = "Accessibility service",
+                        description = "Counts reel and short swipes on-device. Never reads personal data.",
                         isGranted = isAccessibilityGranted,
                         onEnable = {
                             showAccessibilityDisclosureDialog = true
@@ -212,11 +217,21 @@ fun PermissionSetupWizardScreen(
                     if (isAndroid13Plus) {
                         PermissionItemRow(
                             icon = Icons.Default.Notifications,
-                            title = "Notifications (Optional)",
-                            description = "Daily limit alerts and streak milestone reminders.",
+                            title = "Notifications",
+                            description = "Required for Strict Mode interruption alerts and cooldown reminders.",
                             isGranted = isNotificationGranted,
                             onEnable = {
-                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                val activity = context as? Activity
+                                val canShowRationale = activity != null &&
+                                    androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(
+                                        activity,
+                                        Manifest.permission.POST_NOTIFICATIONS
+                                    )
+                                if (hasRequestedNotification && !canShowRationale) {
+                                    PermissionSetupManager.openNotificationSettings(context)
+                                } else {
+                                    notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                             }
                         )
                     }
@@ -233,18 +248,22 @@ fun PermissionSetupWizardScreen(
                             .height(50.dp),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Text("Continue to Re:Focus", fontWeight = FontWeight.Bold)
+                        Text("Continue to Ticks", fontWeight = FontWeight.Bold)
                         Spacer(modifier = Modifier.width(8.dp))
                         Icon(imageVector = Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
                     }
                 } else {
                     TextButton(
-                        onClick = { showRestrictedSettingsInstructions = true }
+                        onClick = { showRestrictedSettingsInstructions = true },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
                         Text(
                             text = "Setting greyed out? Allow restricted settings",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.Medium,
+                                textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline
+                            ),
+                            color = com.reeltrak.app.core.ui.theme.ReFocusColors.accentText
                         )
                     }
                 }
@@ -277,7 +296,7 @@ fun PermissionSetupWizardScreen(
                 },
                 text = {
                     Text(
-                        text = "Re:Focus uses Accessibility access to detect Reels and Shorts and count video transitions. Processing happens on your device. Re:Focus does not collect messages, passwords, keystrokes, or unrelated app activity.",
+                        text = "Ticks uses Accessibility access to detect Reels and Shorts and count video transitions. Processing happens on your device. Ticks does not collect messages, passwords, keystrokes, or unrelated app activity.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -289,7 +308,7 @@ fun PermissionSetupWizardScreen(
                             PermissionSetupManager.openAccessibilitySettings(context)
                         }
                     ) {
-                        Text("I Understand & Accept", fontWeight = FontWeight.Bold)
+                        Text("Open Settings", fontWeight = FontWeight.Bold)
                     }
                 },
                 dismissButton = {
@@ -385,11 +404,12 @@ private fun PermissionItemRow(
                 Button(
                     onClick = onEnable,
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                 ) {
                     Text(
                         text = "Enable",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
                     )
                 }
             }
@@ -423,7 +443,8 @@ private fun RestrictedSettingsScreenView(
         ) {
             TextButton(
                 onClick = onBack,
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -440,7 +461,7 @@ private fun RestrictedSettingsScreenView(
             }
 
             Text(
-                text = "Re:Focus",
+                text = "Ticks",
                 style = MaterialTheme.typography.labelLarge.copy(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.5.sp
@@ -471,7 +492,7 @@ private fun RestrictedSettingsScreenView(
         WalkthroughItem(
             stepNumber = "1",
             title = "Open App Info",
-            description = "Tap the button below to open Re:Focus settings."
+            description = "Tap the button below to open Ticks settings."
         )
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -487,7 +508,7 @@ private fun RestrictedSettingsScreenView(
         WalkthroughItem(
             stepNumber = "3",
             title = "Select 'Allow restricted settings'",
-            description = "Confirm with device biometric or PIN, then return to Re:Focus."
+            description = "Confirm with device biometric or PIN, then return to Ticks."
         )
 
         Spacer(modifier = Modifier.height(24.dp))

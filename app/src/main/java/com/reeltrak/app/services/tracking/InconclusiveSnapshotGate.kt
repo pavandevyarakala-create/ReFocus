@@ -25,9 +25,13 @@ internal class InconclusiveSnapshotGate {
         firstInconclusiveEventTime != null
     }
 
-    /** Returns null for an inconclusive read, both on its first pass and its bounded retry. */
-    fun resolve(snapshot: DetectionSnapshot, eventTime: Long): DetectionSnapshot? = synchronized(lock) {
-        if (!snapshot.isInconclusive) {
+    /** Returns null for an inconclusive read or transient closing transition, both on first pass and bounded retry. */
+    fun resolve(
+        snapshot: DetectionSnapshot,
+        eventTime: Long,
+        isClosingTransition: Boolean = false
+    ): DetectionSnapshot? = synchronized(lock) {
+        if (!snapshot.isInconclusive && !isClosingTransition) {
             firstInconclusiveEventTime = null
             return@synchronized snapshot
         }
@@ -38,8 +42,8 @@ internal class InconclusiveSnapshotGate {
 
     companion object {
         // The tree reader retries null roots twice at 40 ms and the queue retries once after
-        // 25 ms. One second allows those IPC/layout passes plus several UI frames, then fails
+        // 25 ms. 150-200ms allows those IPC/layout passes plus several UI frames, then fails
         // safe if no valid reel or confirmed non-reel tree arrives.
-        const val MAX_RECOVERY_MS = 1_000L
+        const val MAX_RECOVERY_MS = 200L
     }
 }

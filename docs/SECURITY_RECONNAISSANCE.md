@@ -81,7 +81,7 @@ Re:Focus is an Android digital wellbeing application designed to track and limit
   }
   ```
 - **Security Impact & Risk:**
-  The live/test Razorpay API secret key (`MvcuJz39QJsQXGf0cPSvfgib`) is hardcoded as a fallback literal directly in source code. Any party with source access (or if packaged/leaked in version control) can sign arbitrary payment payloads, issue fake payment verifications, manipulate Razorpay merchant settings, or trigger fraudulent refunds/captures.
+  The live/test Razorpay API secret key (`[REDACTED_RAZORPAY_TEST_KEY_SECRET]`) is hardcoded as a fallback literal directly in source code. Any party with source access (or if packaged/leaked in version control) can sign arbitrary payment payloads, issue fake payment verifications, manipulate Razorpay merchant settings, or trigger fraudulent refunds/captures.
 - **Exploitability:** **Directly Exploitable** if this key is active on Razorpay or if repository is exposed.
 - **Remediation Action Needed Later:**
   1. Revoke and rotate `RAZORPAY_KEY_SECRET` immediately in Razorpay Dashboard.

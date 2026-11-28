@@ -22,7 +22,7 @@ enum class PermissionState {
 }
 
 /**
- * Type of permission or setup capability needed by Re:Focus.
+ * Type of permission or setup capability needed by Ticks.
  */
 enum class SetupRequirementType {
     RESTRICTED_SETTINGS,
@@ -45,6 +45,20 @@ data class SetupRequirement(
 object PermissionSetupManager {
 
     private const val PLAY_STORE_PACKAGE = "com.android.vending"
+    private const val PREFS_NAME = "permission_setup_prefs"
+    private const val KEY_NOTIFICATION_REQUESTED = "notification_permission_requested"
+
+    fun hasRequestedNotificationPermission(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NOTIFICATION_REQUESTED, false)
+    }
+
+    fun markNotificationPermissionRequested(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_NOTIFICATION_REQUESTED, true)
+            .apply()
+    }
 
     /**
      * Detects if the app was installed from outside Google Play Store (sideloaded APK).
@@ -139,7 +153,7 @@ object PermissionSetupManager {
                     type = SetupRequirementType.RESTRICTED_SETTINGS,
                     title = "Android Security Step",
                     description = "Allow restricted settings in App Info.",
-                    whyNeeded = "Because Re:Focus was installed outside Google Play, Android adds this standard confirmation to unlock sensitive settings.",
+                    whyNeeded = "Because Ticks was installed outside Google Play, Android adds this standard confirmation to unlock sensitive settings.",
                     state = PermissionState.NOT_GRANTED
                 )
             )
@@ -151,7 +165,7 @@ object PermissionSetupManager {
                 type = SetupRequirementType.OVERLAY,
                 title = "Display Over Other Apps",
                 description = "Display the floating reel counter while viewing supported apps.",
-                whyNeeded = "Allows Re:Focus to display a non-intrusive floating tracker directly on screen while you browse Reels.",
+                whyNeeded = "Allows Ticks to display a non-intrusive floating tracker directly on screen while you browse Reels.",
                 state = overlayState
             )
         )
@@ -162,7 +176,7 @@ object PermissionSetupManager {
                 type = SetupRequirementType.ACCESSIBILITY,
                 title = "Accessibility Service",
                 description = "Detect short-form video feeds and track time spent.",
-                whyNeeded = "Enables Re:Focus to recognize when Instagram Reels or YouTube Shorts are actively playing to increment your session count.",
+                whyNeeded = "Enables Ticks to recognize when Instagram Reels or YouTube Shorts are actively playing to increment your session count.",
                 state = accessibilityState
             )
         )
@@ -174,7 +188,7 @@ object PermissionSetupManager {
                     type = SetupRequirementType.NOTIFICATIONS,
                     title = "Notifications",
                     description = "Stay informed about your daily limit and habit streaks.",
-                    whyNeeded = "Re:Focus sends timely reminders when you approach or reach your custom reel limits.",
+                    whyNeeded = "Ticks sends timely reminders when you approach or reach your custom reel limits.",
                     state = notificationState
                 )
             )
@@ -184,11 +198,30 @@ object PermissionSetupManager {
     }
 
     /**
-     * Checks if all mandatory core requirements (Overlay and Accessibility) are satisfied.
+     * Checks if all mandatory core requirements (Overlay, Accessibility, and Notifications on Android 13+) are satisfied.
      */
     fun areCoreRequirementsSatisfied(context: Context): Boolean {
-        return getOverlayPermissionState(context) == PermissionState.GRANTED &&
-                getAccessibilityServiceState(context) == PermissionState.GRANTED
+        return areCoreRequirementsSatisfied(
+            overlayState = getOverlayPermissionState(context),
+            accessibilityState = getAccessibilityServiceState(context),
+            notificationState = getNotificationPermissionState(context)
+        )
+    }
+
+    /**
+     * Pure state check for mandatory core requirements.
+     * Notifications are required when applicable (Android 13+) and treated as satisfied when NOT_APPLICABLE (< Android 13).
+     */
+    fun areCoreRequirementsSatisfied(
+        overlayState: PermissionState,
+        accessibilityState: PermissionState,
+        notificationState: PermissionState
+    ): Boolean {
+        val notificationSatisfied = notificationState == PermissionState.GRANTED ||
+                notificationState == PermissionState.NOT_APPLICABLE
+        return overlayState == PermissionState.GRANTED &&
+                accessibilityState == PermissionState.GRANTED &&
+                notificationSatisfied
     }
 
     /**
@@ -217,6 +250,20 @@ object PermissionSetupManager {
     fun openAccessibilitySettings(context: Context) {
         try {
             val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            openAppDetailsSettings(context)
+        }
+    }
+
+    /**
+     * Launches App Notification Settings directly (Android 8+), falling back to App Info.
+     */
+    fun openNotificationSettings(context: Context) {
+        try {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
             context.startActivity(intent)
         } catch (e: Exception) {
             openAppDetailsSettings(context)

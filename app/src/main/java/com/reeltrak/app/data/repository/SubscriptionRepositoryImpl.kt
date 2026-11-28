@@ -14,6 +14,7 @@ import com.reeltrak.app.data.security.authorization.AuthorizationToken
 import com.reeltrak.app.domain.models.AccessState
 import com.reeltrak.app.domain.models.SubscriptionInfo
 import com.reeltrak.app.domain.models.SubscriptionState
+import com.reeltrak.app.domain.repository.CouponValidationResult
 import com.reeltrak.app.domain.repository.SubscriptionRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -35,6 +37,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -66,6 +69,7 @@ class SubscriptionRepositoryImpl @Inject constructor(
     ) : this(firestore, subscriptionTimeAuthority, httpClient, CoroutineScope(SupervisorJob() + Dispatchers.IO))
 
     private val TAG = "SubscriptionRepo"
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaTypeOrNull()
     private val workerBaseUrl = com.reeltrak.app.core.network.NetworkConstants.WORKER_BASE_URL
     internal var lastServerSyncTimestampMs: Long = 0L
 
@@ -123,14 +127,27 @@ class SubscriptionRepositoryImpl @Inject constructor(
                     return@callbackFlow
                 }
 
+                val hasResolvedSnapshot = java.util.concurrent.atomic.AtomicBoolean(false)
+                val offlineFallbackJob = launch {
+                    delay(3500L)
+                    if (hasResolvedSnapshot.compareAndSet(false, true)) {
+                        Log.w("SUB_DEBUG_REPOSITORY", "Subscription snapshot timed out without cached document; falling back to LOCKED_DEFAULT")
+                        trySend(SubscriptionState.Success(SubscriptionInfo.LOCKED_DEFAULT))
+                    }
+                }
+
                 val registration = docRef.addSnapshotListener { snapshot: DocumentSnapshot?, error ->
                     if (error != null) {
+                        hasResolvedSnapshot.set(true)
+                        offlineFallbackJob.cancel()
                         Log.w("SUB_DEBUG_REPOSITORY", "SnapshotListener failed for subscription document", error)
                         trySend(SubscriptionState.Error(error.localizedMessage ?: "Failed to load subscription"))
                         return@addSnapshotListener
                     }
 
                     if (snapshot != null && snapshot.exists()) {
+                        hasResolvedSnapshot.set(true)
+                        offlineFallbackJob.cancel()
                         try {
                             val dto = CloudSubscriptionDto.fromSnapshot(snapshot)
                             val isFromCache = snapshot.metadata.isFromCache
@@ -191,8 +208,12 @@ class SubscriptionRepositoryImpl @Inject constructor(
                         if (isFromCache) {
                             Log.d("SUB_DEBUG_REPOSITORY", "Subscription document not present in cache; awaiting server fetch...")
                             Log.d("STARTUP_DEBUG", "SubscriptionRepo: Document not in cache -> Loading")
-                            trySend(SubscriptionState.Loading)
+                            if (!hasResolvedSnapshot.get()) {
+                                trySend(SubscriptionState.Loading)
+                            }
                         } else {
+                            hasResolvedSnapshot.set(true)
+                            offlineFallbackJob.cancel()
                             Log.d("SUB_DEBUG_REPOSITORY", "Subscription document confirmed absent on server -> LOCKED")
                             Log.d("STARTUP_DEBUG", "SubscriptionRepo: Document confirmed absent on server -> LOCKED")
                             trySend(SubscriptionState.Success(SubscriptionInfo.LOCKED_DEFAULT))
@@ -200,7 +221,10 @@ class SubscriptionRepositoryImpl @Inject constructor(
                     }
                 }
 
-                awaitClose { registration.remove() }
+                awaitClose {
+                    offlineFallbackJob.cancel()
+                    registration.remove()
+                }
             }
         }
     }.distinctUntilChanged()
@@ -310,7 +334,7 @@ class SubscriptionRepositoryImpl @Inject constructor(
             val request = Request.Builder()
                 .url("$workerBaseUrl/api/ensure-subscription")
                 .header("Authorization", "Bearer $token")
-                .post("{}".toRequestBody())
+                .post("{}".toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
                 .build()
 
             val response = httpClient.newCall(request).execute()
@@ -332,7 +356,7 @@ class SubscriptionRepositoryImpl @Inject constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to ensure subscription", e)
-            Log.e("STARTUP_DEBUG", "SubscriptionRepo: ensureSubscription() failed: ${e.message}", e)
+            Log.e("STARTUP_DEBUG", "SubscriptionRepo: ensureSubscription() failed: ${e.javaClass.simpleName}")
             return Result.failure(e)
         }
     }
@@ -546,7 +570,8 @@ class SubscriptionRepositoryImpl @Inject constructor(
             val request = Request.Builder()
                 .url("$workerBaseUrl/api/restore-subscription")
                 .header("Authorization", "Bearer $token")
-                .post("{}".toRequestBody())
+                .header("Content-Type", "application/json")
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
             val response = httpClient.newCall(request).execute()
@@ -571,11 +596,18 @@ class SubscriptionRepositoryImpl @Inject constructor(
     override suspend fun cancelSubscription(): Result<Unit> = withContext(Dispatchers.IO) {
         val user = Firebase.auth.currentUser ?: return@withContext Result.failure(Exception("Not signed in"))
         try {
+            val currentInfo = lastRefreshedInfo
+            if (currentInfo?.subscriptionId?.startsWith("GPA.") == true || currentInfo?.subscriptionId?.startsWith("play_") == true) {
+                // Subscription is managed by Google Play Billing; instruct caller to manage via Play Store
+                return@withContext Result.failure(Exception("Google Play subscriptions must be cancelled through Google Play."))
+            }
+
             val token = user.getIdToken(false).await().token ?: throw Exception("Failed to get ID token")
             val request = Request.Builder()
                 .url("$workerBaseUrl/api/cancel-subscription")
                 .header("Authorization", "Bearer $token")
-                .post("{}".toRequestBody())
+                .header("Content-Type", "application/json")
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
             val response = httpClient.newCall(request).execute()
@@ -586,7 +618,8 @@ class SubscriptionRepositoryImpl @Inject constructor(
             } else {
                 val errorBody = response.body?.string()
                 val errorMsg = try {
-                    org.json.JSONObject(errorBody ?: "{}").optString("error", "Cancellation failed")
+                    val json = org.json.JSONObject(errorBody ?: "{}")
+                    json.optString("error", json.optString("message", "Cancellation failed"))
                 } catch (e: Exception) {
                     "Server returned ${response.code}"
                 }
@@ -688,7 +721,7 @@ class SubscriptionRepositoryImpl @Inject constructor(
                 .url("$workerBaseUrl/api/subscription/lease")
                 .header("Authorization", "Bearer $token")
                 .header("Content-Type", "application/json")
-                .post("{}".toRequestBody())
+                .post("{}".toRequestBody("application/json".toMediaTypeOrNull()))
                 .build()
 
             val response = httpClient.newCall(request).execute()
@@ -747,8 +780,98 @@ class SubscriptionRepositoryImpl @Inject constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to fetch authorization lease", e)
-            Log.e("STARTUP_DEBUG", "SubscriptionRepo: fetchAuthorizationLease() failed: ${e.message}", e)
+            Log.e("STARTUP_DEBUG", "SubscriptionRepo: fetchAuthorizationLease() failed: ${e.javaClass.simpleName}")
             return Result.failure(e)
+        }
+    }
+
+    override suspend fun validateCoupon(code: String): Result<CouponValidationResult> = withContext(Dispatchers.IO) {
+        val trimmedCode = code.trim().uppercase()
+        if (trimmedCode.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Coupon code cannot be empty"))
+        }
+        val user = Firebase.auth.currentUser ?: return@withContext Result.failure(Exception("Not logged in"))
+        val targetUid = user.uid
+
+        try {
+            val currentUser = Firebase.auth.currentUser
+            if (currentUser == null || currentUser.uid != targetUid) {
+                return@withContext Result.failure(IllegalStateException("User account changed or logged out"))
+            }
+            val token = currentUser.getIdToken(false).await().token ?: throw Exception("Failed to get ID token")
+
+            val jsonBody = org.json.JSONObject().apply {
+                put("code", trimmedCode)
+            }.toString()
+
+            val request = Request.Builder()
+                .url("$workerBaseUrl/api/coupon/validate")
+                .header("Authorization", "Bearer $token")
+                .header("Content-Type", "application/json")
+                .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            val response = httpClient.newCall(request).execute()
+            val bodyString = response.body?.string() ?: "{}"
+            val jsonObject = com.google.gson.JsonParser.parseString(bodyString).asJsonObject
+
+            if (response.isSuccessful) {
+                val isValid = jsonObject.get("valid")?.asBoolean ?: false
+                if (isValid) {
+                    val resCode = jsonObject.get("couponCode")?.asString
+                        ?: jsonObject.get("code")?.asString
+                        ?: trimmedCode
+                    val discountPaise = jsonObject.get("discountPaise")?.asLong ?: 1000L
+                    val discountCycles = jsonObject.get("discountCycles")?.asInt ?: 3
+                    val introAmountPaise = jsonObject.get("introAmountPaise")?.asLong
+                        ?: jsonObject.get("introductoryAmountPaise")?.asLong ?: 1900L
+                    val renewalAmountPaise = jsonObject.get("renewalAmountPaise")?.asLong ?: 2900L
+                    val standardAmountPaise = jsonObject.get("standardAmountPaise")?.asLong ?: 3900L
+                    val yearlyIntroAmountPaise = jsonObject.get("yearlyIntroAmountPaise")?.asLong
+                        ?: jsonObject.get("yearlyIntroductoryAmountPaise")?.asLong ?: 24900L
+                    val yearlyRenewalAmountPaise = jsonObject.get("yearlyRenewalAmountPaise")?.asLong ?: 24900L
+                    val yearlyStandardAmountPaise = jsonObject.get("yearlyStandardAmountPaise")?.asLong ?: 34900L
+                    val message = jsonObject.get("description")?.asString
+                        ?: jsonObject.get("message")?.asString
+
+                    Result.success(
+                        CouponValidationResult(
+                            isValid = true,
+                            code = resCode,
+                            discountPaise = discountPaise,
+                            discountCycles = discountCycles,
+                            introductoryAmountPaise = introAmountPaise,
+                            renewalAmountPaise = renewalAmountPaise,
+                            standardAmountPaise = standardAmountPaise,
+                            yearlyIntroAmountPaise = yearlyIntroAmountPaise,
+                            yearlyRenewalAmountPaise = yearlyRenewalAmountPaise,
+                            yearlyStandardAmountPaise = yearlyStandardAmountPaise,
+                            message = message
+                        )
+                    )
+                } else {
+                    val errorMsg = jsonObject.get("error")?.asString ?: "Invalid coupon code."
+                    Result.success(
+                        CouponValidationResult(
+                            isValid = false,
+                            code = trimmedCode,
+                            error = errorMsg
+                        )
+                    )
+                }
+            } else {
+                val errorMsg = jsonObject.get("error")?.asString ?: "Failed to validate coupon (HTTP ${response.code})"
+                Result.success(
+                    CouponValidationResult(
+                        isValid = false,
+                        code = trimmedCode,
+                        error = errorMsg
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to validate coupon", e)
+            Result.failure(e)
         }
     }
 }

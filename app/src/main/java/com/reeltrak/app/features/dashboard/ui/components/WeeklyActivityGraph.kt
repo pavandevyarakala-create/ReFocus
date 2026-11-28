@@ -26,6 +26,8 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import com.reeltrak.app.core.ui.theme.ReFocusColors
 
+private val CHART_DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM")
+
 @Composable
 fun WeeklyActivityGraph(
     weeklyData: List<DailyBlocks>,
@@ -58,11 +60,11 @@ fun WeeklyActivityGraph(
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isNarrowScreen = maxWidth < 350.dp
             val cardHorizontalPadding = if (isNarrowScreen) 12.dp else 16.dp
-            val yAxisWidth = if (isNarrowScreen) 24.dp else 28.dp
+            val yAxisWidth = if (isNarrowScreen) 34.dp else 38.dp
             val axisSpacerWidth = if (isNarrowScreen) 6.dp else 8.dp
             val chartHorizontalPadding = if (isNarrowScreen) 2.dp else 4.dp
-            val labelFontSize = if (isNarrowScreen) 9.sp else 9.5.sp
-            val labelLetterSpacing = if (isNarrowScreen) (-0.4).sp else (-0.2).sp
+            val labelFontSize = if (isNarrowScreen) 10.5.sp else 11.sp
+            val labelLetterSpacing = 0.sp
 
             Column(
                 modifier = Modifier
@@ -225,7 +227,7 @@ fun WeeklyActivityGraph(
                                             "Today"
                                         } else {
                                             val date = LocalDate.ofEpochDay(daily.dateEpochDay)
-                                            date.format(DateTimeFormatter.ofPattern("dd/MM"))
+                                            date.format(CHART_DATE_FORMATTER)
                                         }
                                     }
 

@@ -136,7 +136,10 @@ fun SubscriptionCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         val headerIcon = when {
                             accessState == AccessState.INITIALIZING -> Icons.Default.HourglassTop
                             accessState == AccessState.LOCKED -> Icons.Default.Lock
@@ -158,21 +161,22 @@ fun SubscriptionCard(
                             tint = headerColor,
                             modifier = Modifier.size(20.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
 
                         val headerLabel = when {
                             accessState == AccessState.INITIALIZING -> "Subscription"
                             accessState == AccessState.LOCKED -> "Subscription Required"
                             isCancelled -> "Subscription Cancelled"
                             accessState == AccessState.ACTIVE -> "Membership"
-                            else -> "Free Trial"
+                            else -> "7-Day Intro Access"
                         }
 
                         Text(
                             text = headerLabel,
                             style = MaterialTheme.typography.labelMedium,
                             color = headerColor,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
                     }
 
@@ -182,7 +186,7 @@ fun SubscriptionCard(
                         accessState == AccessState.LOCKED -> if (subscriptionInfo.trialEnd != null && subscriptionInfo.status == SubscriptionStatus.NONE) "Trial Expired" else "Locked"
                         isCancelled -> "Cancelled"
                         accessState == AccessState.ACTIVE -> subscriptionInfo.plan.displayName
-                        else -> "7-Day Free Trial"
+                        else -> "7-Day Intro"
                     }
 
                     val badgeBg = when {
@@ -210,49 +214,49 @@ fun SubscriptionCard(
                         Text(
                             text = badgeText,
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = badgeColor
+                            color = badgeColor,
+                            maxLines = 1
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
-                // Title
+                // Title and Status
                 val titleText = when {
                     accessState == AccessState.INITIALIZING -> "Checking Status"
                     accessState == AccessState.LOCKED -> "Subscription Required"
                     isCancelled -> "Subscription Cancelled"
-                    accessState == AccessState.ACTIVE -> subscriptionInfo.plan.displayName
-                    else -> "Free Trial"
+                    accessState == AccessState.ACTIVE -> "Ticks Premium • ${subscriptionInfo.plan.displayName}"
+                    else -> "7-Day Introductory Access"
                 }
 
                 Text(
                     text = titleText,
-                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1
                 )
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Countdown and End Date Box for TRIAL and ACTIVE
+                // Countdown and End Date displayed horizontally
                 if (isUnlocked && remainingDurationMs > 0L) {
+                    Spacer(modifier = Modifier.height(10.dp))
                     Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp),
-                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = Icons.Default.HourglassTop,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(15.dp),
                                     tint = if (isTrial) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -260,53 +264,39 @@ fun SubscriptionCard(
                                     text = liveRemainingText,
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         fontWeight = FontWeight.SemiBold,
-                                        fontSize = 14.sp
+                                        fontSize = 13.sp
                                     ),
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
                                 )
                             }
 
                             if (formattedEndDate != null) {
                                 val endPrefix = when {
-                                    isTrial -> "Ends: "
-                                    isCancelled -> "Access until: "
-                                    else -> "Expires: "
+                                    isTrial -> "Ends "
+                                    isCancelled -> "Until "
+                                    else -> "Expires "
                                 }
                                 Text(
                                     text = "$endPrefix$formattedEndDate",
                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
                 }
-
-                // Description Subtitle
-                val descriptionText = when {
-                    accessState == AccessState.INITIALIZING -> "Verifying your subscription status with the server..."
-                    accessState == AccessState.LOCKED -> "No active subscription"
-                    isCancelled -> "Your subscription was cancelled, but you still have access until the end of your billing cycle."
-                    accessState == AccessState.ACTIVE -> "Your subscription is active. All features, counter overlays, limits, and habit analytics are unlocked."
-                    else -> "You have full access to all features, counter overlays, limits, and habit analytics during your trial."
-                }
-
-                Text(
-                    text = descriptionText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
 
                 // CTA Button when locked (suppressed during INITIALIZING)
                 if (!isUnlocked && accessState != AccessState.INITIALIZING) {
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
 
                     Button(
                         onClick = onUpgradeClick,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp),
+                            .height(48.dp),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,

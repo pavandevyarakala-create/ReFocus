@@ -3,17 +3,20 @@ package com.reeltrak.app.services
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.OvershootInterpolator
+import androidx.compose.animation.*
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -22,16 +25,29 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -43,6 +59,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import com.reeltrak.app.BuildConfig
+import com.reeltrak.app.services.overlay.liquid.LiquidPhysicsEngine
+import com.reeltrak.app.services.overlay.liquid.LiquidPhysicsState
+import com.reeltrak.app.services.overlay.liquid.LiquidGlassRenderer
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import androidx.compose.runtime.withFrameNanos
 import com.reeltrak.app.core.ui.theme.ReFocusColors
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -77,8 +99,135 @@ import kotlinx.coroutines.launch
 
 class FloatingCounterManager(
     private val context: Context,
-    private val stateFlow: StateFlow<OverlayState>
+    private val stateFlow: StateFlow<OverlayState>,
+    var snapThresholdDp: Float = DEFAULT_SNAP_THRESHOLD_DP
 ) : LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
+
+    companion object {
+        const val DEFAULT_SNAP_THRESHOLD_DP = 32f
+
+        data class SnapPositionResult(
+            val targetX: Int,
+            val targetSnap: String,
+            val isSnapped: Boolean
+        )
+
+        fun calculateTargetPosition(
+            currentX: Int,
+            viewWidth: Int,
+            screenWidth: Int,
+            snapThresholdPx: Int
+        ): SnapPositionResult {
+            val maxX = screenWidth - viewWidth
+            if (snapThresholdPx <= 0) {
+                val clampedX = currentX.coerceIn(0, Math.max(0, maxX))
+                return SnapPositionResult(clampedX, "CUSTOM", isSnapped = false)
+            }
+
+            val leftSnapX = -(viewWidth * 0.35f).toInt()
+            val centerSnapX = maxX / 2
+            val rightSnapX = maxX + (viewWidth * 0.35f).toInt()
+
+            val distLeft = if (currentX <= 0) 0 else currentX
+            val distRight = if (currentX >= maxX) 0 else maxX - currentX
+            val distCenter = Math.abs(currentX - centerSnapX)
+
+            val isNearLeft = distLeft <= snapThresholdPx
+            val isNearCenter = distCenter <= snapThresholdPx
+            val isNearRight = distRight <= snapThresholdPx
+
+            return when {
+                isNearLeft && (!isNearCenter || distLeft <= distCenter) && (!isNearRight || distLeft <= distRight) -> {
+                    SnapPositionResult(leftSnapX, "LEFT", isSnapped = true)
+                }
+                isNearRight && (!isNearCenter || distRight <= distCenter) && (!isNearLeft || distRight <= distLeft) -> {
+                    SnapPositionResult(rightSnapX, "RIGHT", isSnapped = true)
+                }
+                isNearCenter -> {
+                    SnapPositionResult(centerSnapX, "CENTER", isSnapped = true)
+                }
+                else -> {
+                    val clampedX = currentX.coerceIn(0, Math.max(0, maxX))
+                    SnapPositionResult(clampedX, "CUSTOM", isSnapped = false)
+                }
+            }
+        }
+
+        fun calculateNormalizedCoordinates(
+            targetX: Int,
+            targetY: Int,
+            targetSnap: String,
+            viewWidth: Int,
+            viewHeight: Int,
+            screenWidth: Int,
+            screenHeight: Int,
+            safeTopInset: Int,
+            safeBottomInset: Int
+        ): Pair<Float, Float> {
+            val maxX = screenWidth - viewWidth
+            val normX = if (maxX > 0) {
+                when (targetSnap) {
+                    "LEFT" -> 0f
+                    "RIGHT" -> 1f
+                    "CENTER" -> 0.5f
+                    else -> (targetX.toFloat() / maxX.toFloat()).coerceIn(0f, 1f)
+                }
+            } else 0.5f
+
+            val maxY = screenHeight - viewHeight - safeBottomInset
+            val availableY = Math.max(1, maxY - safeTopInset)
+            val normY = ((targetY - safeTopInset).toFloat() / availableY.toFloat()).coerceIn(0f, 1f)
+
+            return Pair(normX, normY)
+        }
+
+        fun restorePositionFromNormalized(
+            savedSnap: String,
+            savedNormX: Float,
+            savedNormY: Float,
+            fallbackX: Int?,
+            fallbackY: Int?,
+            viewWidth: Int,
+            viewHeight: Int,
+            screenWidth: Int,
+            screenHeight: Int,
+            safeTopInset: Int,
+            safeBottomInset: Int
+        ): Pair<Int, Int> {
+            val maxX = screenWidth - viewWidth
+            val leftSnapX = -(viewWidth * 0.35f).toInt()
+            val rightSnapX = maxX + (viewWidth * 0.35f).toInt()
+            val centerSnapX = maxX / 2
+
+            val restoredX = when (savedSnap) {
+                "LEFT" -> leftSnapX
+                "RIGHT" -> rightSnapX
+                "CENTER" -> centerSnapX
+                else -> {
+                    if (savedNormX in 0f..1f && maxX > 0) {
+                        (savedNormX * maxX).toInt().coerceIn(0, Math.max(0, maxX))
+                    } else if (fallbackX != null) {
+                        fallbackX.coerceIn(0, Math.max(0, maxX))
+                    } else {
+                        centerSnapX
+                    }
+                }
+            }
+
+            val maxY = screenHeight - viewHeight - safeBottomInset
+            val availableY = Math.max(1, maxY - safeTopInset)
+
+            val restoredY = if (savedNormY in 0f..1f) {
+                (safeTopInset + savedNormY * availableY).toInt().coerceIn(safeTopInset, Math.max(safeTopInset, maxY))
+            } else if (fallbackY != null) {
+                fallbackY.coerceIn(safeTopInset, Math.max(safeTopInset, maxY))
+            } else {
+                safeTopInset
+            }
+
+            return Pair(restoredX, restoredY)
+        }
+    }
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var composeView: ComposeView? = null
@@ -104,6 +253,7 @@ class FloatingCounterManager(
     private var windowOffsetCollectorJob: Job? = null
 
     private val windowOffsetFlow = MutableStateFlow<Pair<Int, Int>?>(null)
+    private val liquidPhysicsEngine = LiquidPhysicsEngine()
     private var snapAnimator: ValueAnimator? = null
     val snapStateFlow = MutableStateFlow("CENTER")
     private var accumulatedInwardDrag = 0f
@@ -147,6 +297,20 @@ class FloatingCounterManager(
         }
     }
 
+    private fun getSafeBottomInset(density: Float, extraPadding: Int = (16 * density).toInt()): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = windowManager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout()
+            )
+            val bottom = insets.bottom
+            if (bottom > 0) bottom + extraPadding else extraPadding
+        } else {
+            val resourceId = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            val navBottom = if (resourceId > 0) context.resources.getDimensionPixelSize(resourceId) else 0
+            navBottom + extraPadding
+        }
+    }
+
     private fun saveWindowPosition() {
         val view = composeView ?: return
         val params = view.layoutParams as? WindowManager.LayoutParams ?: return
@@ -155,44 +319,50 @@ class FloatingCounterManager(
         val extraPadding = (-4 * density).toInt()
         val screenDimensions = getScreenDimensions()
         val safeTopInset = getSafeTopInset(density, extraPadding)
+        val safeBottomInset = getSafeBottomInset(density)
         val maxX = screenDimensions.width - view.width
+        val maxYVal = screenDimensions.height - view.height - safeBottomInset
         
-        val currentX = params.x
+        val currentPos = windowOffsetFlow.value ?: Pair(params.x, params.y)
+        val currentX = currentPos.first
+        val currentY = currentPos.second
+        val clampedY = currentY.coerceIn(safeTopInset, Math.max(safeTopInset, maxYVal))
         
-        val leftX = -(view.width * 0.35f).toInt()
-        val centerX = maxX / 2
-        val rightX = maxX + (view.width * 0.35f).toInt()
+        val snapThresholdPx = (snapThresholdDp * density).toInt()
         
-        val distLeft = Math.abs(currentX - leftX)
-        val distCenter = Math.abs(currentX - centerX)
-        val distRight = Math.abs(currentX - rightX)
+        val snapResult = calculateTargetPosition(
+            currentX = currentX,
+            viewWidth = view.width,
+            screenWidth = screenDimensions.width,
+            snapThresholdPx = snapThresholdPx
+        )
         
-        val targetX = when {
-            distLeft <= distCenter && distLeft <= distRight -> leftX
-            distRight <= distCenter && distRight <= distLeft -> rightX
-            else -> centerX
-        }
-        
-        val targetSnap = when (targetX) {
-            leftX -> "LEFT"
-            rightX -> "RIGHT"
-            else -> "CENTER"
-        }
+        val targetX = snapResult.targetX
+        val targetSnap = snapResult.targetSnap
         
         snapStateFlow.value = targetSnap
         
-        val currentY = params.y
-        val screenHeight = screenDimensions.height
-        val maxYVal = screenHeight - view.height - (16 * density).toInt()
-        val clampedY = currentY.coerceIn(safeTopInset, Math.max(safeTopInset, maxYVal))
-        
         animateToPosition(targetX, clampedY)
+        
+        val (normX, normY) = calculateNormalizedCoordinates(
+            targetX = targetX,
+            targetY = clampedY,
+            targetSnap = targetSnap,
+            viewWidth = view.width,
+            viewHeight = view.height,
+            screenWidth = screenDimensions.width,
+            screenHeight = screenDimensions.height,
+            safeTopInset = safeTopInset,
+            safeBottomInset = safeBottomInset
+        )
         
         val prefs = context.getSharedPreferences("overlay_prefs", Context.MODE_PRIVATE)
         prefs.edit()
             .putString("overlay_snap", targetSnap)
             .putInt("overlay_x", targetX)
             .putInt("overlay_y", clampedY)
+            .putFloat("overlay_norm_x", normX)
+            .putFloat("overlay_norm_y", normY)
             .putInt("overlay_last_view_width", view.width)
             .apply()
     }
@@ -203,23 +373,66 @@ class FloatingCounterManager(
         
         snapAnimator?.cancel()
         
-        val startX = params.x
-        val startY = params.y
+        val currentPos = windowOffsetFlow.value ?: Pair(params.x, params.y)
+        val startX = currentPos.first
+        val startY = currentPos.second
         
-        if (startX == targetX && startY == targetY) return
+        if (startX == targetX && startY == targetY) {
+            params.x = targetX
+            params.y = targetY
+            try {
+                windowManager.updateViewLayout(view, params)
+            } catch (e: WindowManager.BadTokenException) {
+                Log.e("OverlayDebug", "[FloatingCounterManager] Overlay attachment failed due to invalid token or missing overlay permission: ${e.message}", e)
+                attachmentPolicy.attachmentFailed(SystemClock.elapsedRealtime())
+                releaseViewAfterFailedAttachment()
+            } catch (e: Exception) { }
+            return
+        }
         
         val pvhX = PropertyValuesHolder.ofInt("x", startX, targetX)
         val pvhY = PropertyValuesHolder.ofInt("y", startY, targetY)
         
+        var lastAnimUptime = SystemClock.uptimeMillis()
+        var hasTriggeredEdgeCollision = false
+        var capturedCollisionVx = 0f
+        var capturedCollisionVy = 0f
+
         snapAnimator = ValueAnimator.ofPropertyValuesHolder(pvhX, pvhY).apply {
-            duration = 350
-            interpolator = OvershootInterpolator(0.9f)
+            duration = 240
+            interpolator = OvershootInterpolator(0.7f)
             addUpdateListener { animator ->
-                windowOffsetFlow.value = Pair(
-                    animator.getAnimatedValue("x") as Int,
-                    animator.getAnimatedValue("y") as Int
-                )
+                val curX = animator.getAnimatedValue("x") as Int
+                val curY = animator.getAnimatedValue("y") as Int
+                val now = SystemClock.uptimeMillis()
+                val dt = ((now - lastAnimUptime).coerceAtLeast(1L)) / 1000f
+                lastAnimUptime = now
+                liquidPhysicsEngine.onWindowPositionUpdate(curX, curY, dt)
+                windowOffsetFlow.value = Pair(curX, curY)
+
+                val currentVx = liquidPhysicsEngine.currentVelocityX
+                val currentVy = liquidPhysicsEngine.currentVelocityY
+
+                // Detect boundary collision moment when window reaches or crosses targetX
+                val reachedBoundary = if (targetX >= startX) curX >= targetX else curX <= targetX
+                if (!hasTriggeredEdgeCollision && reachedBoundary) {
+                    hasTriggeredEdgeCollision = true
+                    capturedCollisionVx = currentVx
+                    capturedCollisionVy = currentVy
+                    liquidPhysicsEngine.onEdgeCollision(capturedCollisionVx, capturedCollisionVy)
+                } else if (!hasTriggeredEdgeCollision) {
+                    capturedCollisionVx = currentVx
+                    capturedCollisionVy = currentVy
+                }
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (!hasTriggeredEdgeCollision) {
+                        hasTriggeredEdgeCollision = true
+                        liquidPhysicsEngine.onEdgeCollision(capturedCollisionVx, capturedCollisionVy)
+                    }
+                }
+            })
             start()
         }
     }
@@ -229,6 +442,11 @@ class FloatingCounterManager(
         Log.d("OverlayDebug", "[FloatingCounterManager] attach() called.")
         if (isDestroyed || attachRequestPending || attachmentPolicy.state == OverlayAttachmentRetryPolicy.State.ATTACHING) return
         if (attachmentPolicy.state == OverlayAttachmentRetryPolicy.State.ATTACHED && composeView != null) return
+        if (!Settings.canDrawOverlays(context)) {
+            Log.w("OverlayDebug", "[FloatingCounterManager] Overlay permission not granted; skipping attach.")
+            detach()
+            return
+        }
 
         attachRequestPending = true
         val attachRunnable = Runnable {
@@ -237,6 +455,11 @@ class FloatingCounterManager(
                 pendingAttachRunnable = null
             }
             if (isDestroyed) return@Runnable
+            if (!Settings.canDrawOverlays(context)) {
+                Log.w("OverlayDebug", "[FloatingCounterManager] Overlay permission revoked before attach; detaching.")
+                detach()
+                return@Runnable
+            }
             try {
                 if (attachmentPolicy.state == OverlayAttachmentRetryPolicy.State.ATTACHED) {
                     if (composeView != null) return@Runnable
@@ -263,9 +486,16 @@ class FloatingCounterManager(
                         val state by stateFlow.collectAsState()
                         val snapState by snapStateFlow.collectAsState()
 
-                        val isCounterDark = when (state.counterThemeMode) {
-                            com.reeltrak.app.domain.models.ThemeMode.LIGHT -> false
-                            com.reeltrak.app.domain.models.ThemeMode.DARK -> true
+                        val isCounterDark = when (state.counterAppearance) {
+                            com.reeltrak.app.domain.models.CounterAppearance.DARK -> true
+                            com.reeltrak.app.domain.models.CounterAppearance.LIGHT -> false
+                            com.reeltrak.app.domain.models.CounterAppearance.WATER_BUBBLE -> {
+                                when (state.counterThemeMode) {
+                                    com.reeltrak.app.domain.models.ThemeMode.LIGHT -> false
+                                    com.reeltrak.app.domain.models.ThemeMode.DARK -> true
+                                    com.reeltrak.app.domain.models.ThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
+                                }
+                            }
                         }
 
                         GenesisTheme(darkTheme = isCounterDark) {
@@ -273,44 +503,38 @@ class FloatingCounterManager(
                                 FloatingIcon(
                                     state = state,
                                     snapState = snapState,
+                                    liquidPhysicsEngine = liquidPhysicsEngine,
                                     onDrag = { dx, dy ->
                                         snapAnimator?.cancel()
                                         val view = composeView ?: return@FloatingIcon
                                         val params = view.layoutParams as? WindowManager.LayoutParams ?: return@FloatingIcon
-                                        val currentSnap = snapStateFlow.value
                                         
-                                        if (currentSnap == "LEFT" || currentSnap == "RIGHT") {
-                                            val inwardDelta = if (currentSnap == "LEFT") dx else -dx
-                                            accumulatedInwardDrag += inwardDelta
-                                            if (accumulatedInwardDrag < 0f) {
-                                                accumulatedInwardDrag = 0f
-                                            }
-                                            
-                                            val density = context.resources.displayMetrics.density
-                                            val detachThreshold = 48f * density
-                                            
-                                            if (accumulatedInwardDrag >= detachThreshold) {
-                                                snapStateFlow.value = "CENTER"
-                                                accumulatedInwardDrag = 0f
-                                                val newX = if (currentSnap == "LEFT") {
-                                                    -(view.width * 0.35f).toInt() + detachThreshold.toInt()
-                                                } else {
-                                                    val screenWidth = getScreenDimensions().width
-                                                    (screenWidth - (view.width * 0.65f).toInt()) - detachThreshold.toInt()
-                                                }
-                                                windowOffsetFlow.value = Pair(newX, params.y + dy.toInt())
-                                            } else {
-                                                windowOffsetFlow.value = Pair(params.x, params.y + dy.toInt())
-                                            }
-                                        } else {
-                                            windowOffsetFlow.value = Pair(
-                                                params.x + dx.toInt(),
-                                                params.y + dy.toInt()
-                                            )
+                                        val density = context.resources.displayMetrics.density
+                                        val extraPadding = (-4 * density).toInt()
+                                        val screenDimensions = getScreenDimensions()
+                                        val safeTopInset = getSafeTopInset(density, extraPadding)
+                                        val safeBottomInset = getSafeBottomInset(density)
+                                        
+                                        val maxX = screenDimensions.width - view.width
+                                        val maxYVal = screenDimensions.height - view.height - safeBottomInset
+                                        
+                                        val leftSnapX = -(view.width * 0.35f).toInt()
+                                        val rightSnapX = maxX + (view.width * 0.35f).toInt()
+                                        
+                                        val currentPos = windowOffsetFlow.value ?: Pair(params.x, params.y)
+                                        val newX = (currentPos.first + dx.toInt()).coerceIn(leftSnapX, rightSnapX)
+                                        val newY = (currentPos.second + dy.toInt()).coerceIn(safeTopInset, Math.max(safeTopInset, maxYVal))
+                                        
+                                        // When dragged away from docked edges into the screen body, update snapState to CUSTOM
+                                        if (snapStateFlow.value == "LEFT" && newX > 0) {
+                                            snapStateFlow.value = "CUSTOM"
+                                        } else if (snapStateFlow.value == "RIGHT" && newX < maxX) {
+                                            snapStateFlow.value = "CUSTOM"
                                         }
+                                        
+                                        windowOffsetFlow.value = Pair(newX, newY)
                                     },
                                     onDragEnd = {
-                                        accumulatedInwardDrag = 0f
                                         saveWindowPosition()
                                     }
                                 )
@@ -319,11 +543,13 @@ class FloatingCounterManager(
                     }
                 }
                 
-                val layoutFlag = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                val layoutFlag = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 val density = context.resources.displayMetrics.density
                 
                 val prefs = context.getSharedPreferences("overlay_prefs", Context.MODE_PRIVATE)
                 val savedSnap = prefs.getString("overlay_snap", "CENTER") ?: "CENTER"
+                val savedNormX = if (prefs.contains("overlay_norm_x")) prefs.getFloat("overlay_norm_x", -1f) else -1f
+                val savedNormY = if (prefs.contains("overlay_norm_y")) prefs.getFloat("overlay_norm_y", -1f) else -1f
                 val savedX = if (prefs.contains("overlay_x")) prefs.getInt("overlay_x", 0) else null
                 val savedY = if (prefs.contains("overlay_y")) prefs.getInt("overlay_y", 0) else null
                 
@@ -333,32 +559,26 @@ class FloatingCounterManager(
                 val screenWidth = screenDimensions.width
                 val screenHeight = screenDimensions.height
 
-                // Initial position fallback logic
-                val estimatedWidth = 75 * density
-                val initX = savedX ?: when (savedSnap) {
-                    "LEFT" -> -(estimatedWidth * 0.35f).toInt()
-                    "RIGHT" -> (screenWidth - estimatedWidth * 0.65f).toInt()
-                    else -> ((screenWidth - estimatedWidth) / 2).toInt()
-                }
-                
-                val safeTopInset = getSafeTopInset(density, (-4 * density).toInt())
-                val initY = savedY ?: safeTopInset
+                val estimatedWidth = (75 * density).toInt()
+                val estimatedHeight = (50 * density).toInt()
+                val lastViewWidth = prefs.getInt("overlay_last_view_width", estimatedWidth)
 
-                // Clamp to screen bounds if screen size changed
-                val finalX = if (savedX != null) {
-                    val lastViewWidth = prefs.getInt("overlay_last_view_width", estimatedWidth.toInt())
-                    // Simple clamping to ensure it's not totally off-screen
-                    initX.coerceIn(-(lastViewWidth * 0.8f).toInt(), screenWidth - (lastViewWidth * 0.2f).toInt())
-                } else {
-                    initX
-                }
-                
-                val finalY = if (savedY != null) {
-                    val estimatedHeight = 50 * density
-                    initY.coerceIn(0, screenHeight - estimatedHeight.toInt())
-                } else {
-                    initY
-                }
+                val safeTopInset = getSafeTopInset(density, (-4 * density).toInt())
+                val safeBottomInset = getSafeBottomInset(density)
+
+                val (finalX, finalY) = restorePositionFromNormalized(
+                    savedSnap = savedSnap,
+                    savedNormX = savedNormX,
+                    savedNormY = savedNormY,
+                    fallbackX = savedX,
+                    fallbackY = savedY,
+                    viewWidth = lastViewWidth,
+                    viewHeight = estimatedHeight,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    safeTopInset = safeTopInset,
+                    safeBottomInset = safeBottomInset
+                )
                 
                 val params = WindowManager.LayoutParams(
                     WindowManager.LayoutParams.WRAP_CONTENT,
@@ -387,7 +607,7 @@ class FloatingCounterManager(
                 stateCollectorJob = scope.launch {
                     var lastRenderedCount: Int? = null
                     var lastRenderedThemeMode: com.reeltrak.app.domain.models.ThemeMode? = null
-                    var lastRenderedUpdateRequired: Boolean? = null
+                    var lastRenderedUpdateAvailable: Boolean? = null
                     var lastRenderedVisibility: Boolean? = null
 
                     stateFlow.collect { state ->
@@ -402,7 +622,7 @@ class FloatingCounterManager(
                             if (isVisible) {
                                 val countChanged = lastRenderedCount != null && lastRenderedCount != state.count
                                 val themeChanged = lastRenderedThemeMode != null && lastRenderedThemeMode != state.counterThemeMode
-                                val updateChanged = lastRenderedUpdateRequired != null && lastRenderedUpdateRequired != state.isUpdateRequired
+                                val updateChanged = lastRenderedUpdateAvailable != null && lastRenderedUpdateAvailable != state.isUpdateAvailable
 
                                 if (countChanged || themeChanged || updateChanged) {
                                     val digitCountChanged = lastRenderedCount != null &&
@@ -411,7 +631,7 @@ class FloatingCounterManager(
                                     if (BuildConfig.DEBUG) {
                                         Log.d(
                                             "COUNTER_DIAG",
-                                            "[POINT_4_UI_CONSUMED] State consumed: count=${state.count} (prev=$lastRenderedCount), theme=${state.counterThemeMode}, updateRequired=${state.isUpdateRequired}, invalidate=true, requestLayout=$digitCountChanged"
+                                            "[POINT_4_UI_CONSUMED] State consumed: count=${state.count} (prev=$lastRenderedCount), theme=${state.counterThemeMode}, updateAvailable=${state.isUpdateAvailable}, invalidate=true, requestLayout=$digitCountChanged"
                                         )
                                     }
                                     // Always invalidate so ViewRootImpl performs performDraw() on Samsung One UI
@@ -432,7 +652,7 @@ class FloatingCounterManager(
                         }
                         lastRenderedCount = state.count
                         lastRenderedThemeMode = state.counterThemeMode
-                        lastRenderedUpdateRequired = state.isUpdateRequired
+                        lastRenderedUpdateAvailable = state.isUpdateAvailable
                     }
                 }
                 
@@ -446,7 +666,11 @@ class FloatingCounterManager(
                             lp.y = offset.second
                             try {
                                 windowManager.updateViewLayout(view, lp)
-                            } catch (e: Exception) { }
+                            } catch (e: WindowManager.BadTokenException) {
+                Log.e("OverlayDebug", "[FloatingCounterManager] Overlay attachment failed due to invalid token or missing overlay permission: ${e.message}", e)
+                attachmentPolicy.attachmentFailed(SystemClock.elapsedRealtime())
+                releaseViewAfterFailedAttachment()
+            } catch (e: Exception) { }
                         }
                     }
                 }
@@ -455,6 +679,10 @@ class FloatingCounterManager(
                 lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
                 attachmentPolicy.attachmentSucceeded()
                 
+            } catch (e: WindowManager.BadTokenException) {
+                Log.e("OverlayDebug", "[FloatingCounterManager] Overlay attachment failed due to invalid token or missing overlay permission: ${e.message}", e)
+                attachmentPolicy.attachmentFailed(SystemClock.elapsedRealtime())
+                releaseViewAfterFailedAttachment()
             } catch (e: Exception) {
                 Log.e("OverlayDebug", "[FloatingCounterManager] Overlay attachment failed; a later eligible event may retry: ${e.message}", e)
                 attachmentPolicy.attachmentFailed(SystemClock.elapsedRealtime())
@@ -513,6 +741,10 @@ class FloatingCounterManager(
                 // Safety: Force GONE before removal
                 view.visibility = View.GONE
                 if (view.isAttachedToWindow) windowManager.removeView(view)
+            } catch (e: WindowManager.BadTokenException) {
+                Log.e("OverlayDebug", "[FloatingCounterManager] Overlay attachment failed due to invalid token or missing overlay permission: ${e.message}", e)
+                attachmentPolicy.attachmentFailed(SystemClock.elapsedRealtime())
+                releaseViewAfterFailedAttachment()
             } catch (e: Exception) {
                 Log.e("OverlayDebug", "[FloatingCounterManager] Error detaching counter: ${e.message}", e)
             } finally {
@@ -523,6 +755,49 @@ class FloatingCounterManager(
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
     }
     
+    fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        val view = composeView ?: return
+        if (view.isAttachedToWindow) {
+            val params = view.layoutParams as? WindowManager.LayoutParams ?: return
+            val density = context.resources.displayMetrics.density
+            val screenDimensions = getScreenDimensions()
+            val safeTopInset = getSafeTopInset(density, (-4 * density).toInt())
+            val safeBottomInset = getSafeBottomInset(density)
+            
+            val prefs = context.getSharedPreferences("overlay_prefs", Context.MODE_PRIVATE)
+            val currentSnap = snapStateFlow.value
+            val savedNormX = if (prefs.contains("overlay_norm_x")) prefs.getFloat("overlay_norm_x", -1f) else -1f
+            val savedNormY = if (prefs.contains("overlay_norm_y")) prefs.getFloat("overlay_norm_y", -1f) else -1f
+            
+            val (newX, newY) = restorePositionFromNormalized(
+                savedSnap = currentSnap,
+                savedNormX = savedNormX,
+                savedNormY = savedNormY,
+                fallbackX = params.x,
+                fallbackY = params.y,
+                viewWidth = view.width,
+                viewHeight = view.height,
+                screenWidth = screenDimensions.width,
+                screenHeight = screenDimensions.height,
+                safeTopInset = safeTopInset,
+                safeBottomInset = safeBottomInset
+            )
+            
+            if (newX != params.x || newY != params.y) {
+                params.x = newX
+                params.y = newY
+                windowOffsetFlow.value = Pair(newX, newY)
+                try {
+                    windowManager.updateViewLayout(view, params)
+                } catch (e: WindowManager.BadTokenException) {
+                Log.e("OverlayDebug", "[FloatingCounterManager] Overlay attachment failed due to invalid token or missing overlay permission: ${e.message}", e)
+                attachmentPolicy.attachmentFailed(SystemClock.elapsedRealtime())
+                releaseViewAfterFailedAttachment()
+            } catch (e: Exception) { }
+            }
+        }
+    }
+
     fun destroy() {
         isDestroyed = true
         attachmentPolicy.destroy()
@@ -533,10 +808,28 @@ class FloatingCounterManager(
     }
 }
 
+internal const val FLOATING_COUNTER_UPDATE_LABEL = "UPDATE"
+
+/**
+ * F-012: primary text on the floating counter. When any Play update is pending the
+ * counter shows "UPDATE" instead of the number; counting itself continues underneath.
+ */
+internal fun floatingCounterPrimaryText(isUpdateAvailable: Boolean, count: Int): String =
+    if (isUpdateAvailable) FLOATING_COUNTER_UPDATE_LABEL else count.toString()
+
+internal fun counterWidthDpForCount(count: Int): Int = when {
+    count < 10 -> 66
+    count < 100 -> 74
+    count < 1000 -> 84
+    else -> 96
+}
+
 @Composable
 fun FloatingIcon(
     state: OverlayState,
     snapState: String,
+    liquidPhysicsEngine: LiquidPhysicsEngine = remember { LiquidPhysicsEngine() },
+    onOpenAppearance: () -> Unit = {},
     onDrag: (Float, Float) -> Unit,
     onDragEnd: () -> Unit
 ) {
@@ -548,6 +841,53 @@ fun FloatingIcon(
     }
 
     val context = LocalContext.current
+    var isDragging by remember { mutableStateOf(false) }
+
+    val isWaterAppearance = CounterWaterEffectPolicy.shouldRenderWaterSurface(
+        state.waterBubbleEnabled,
+        state.counterAppearance
+    )
+    val animateWater = CounterWaterEffectPolicy.shouldAnimateWater(
+        state.waterBubbleEnabled,
+        state.counterAppearance
+    )
+
+    val liquidGlassRenderer = remember { LiquidGlassRenderer() }
+    var physicsState by remember { mutableStateOf(LiquidPhysicsState.REST) }
+    val physicsWakeChannel = remember { kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED) }
+
+    LaunchedEffect(snapState) {
+        physicsWakeChannel.trySend(Unit)
+    }
+
+    LaunchedEffect(state.waterBubbleEnabled, isDragging, state.isVisible, animateWater) {
+        if (!state.isVisible || !animateWater) return@LaunchedEffect
+        var lastNanos = 0L
+        var restingTicks = 0
+        while (isActive) {
+            withFrameNanos { frameNanos ->
+                val dt = if (lastNanos == 0L) 0.016f else ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.040f)
+                lastNanos = frameNanos
+                physicsState = liquidPhysicsEngine.update(dt)
+            }
+            if (!isDragging && !physicsState.isActivelyMoving) {
+                restingTicks++
+                if (restingTicks < 60) {
+                    // Resting: reduce frame rate (~15 FPS) for subtle resting optical caustics
+                    delay(66L)
+                } else {
+                    // Fully settled: suspend cleanly until pointer interaction or snap change
+                    physicsState = LiquidPhysicsState.REST
+                    physicsWakeChannel.receive()
+                    restingTicks = 0
+                    lastNanos = 0L
+                }
+            } else {
+                restingTicks = 0
+            }
+        }
+    }
+
     val currentReels = state.count
     val isLimitSet = state.dailyGoal > 0
     val dailyGoal = if (isLimitSet) state.dailyGoal else 1
@@ -561,25 +901,31 @@ fun FloatingIcon(
     val cappedProgress = progress.coerceIn(0f, 1f)
     
     val backgroundColor = when {
-        state.isUpdateRequired -> ReFocusColors.errorSoft
+        state.isUpdateAvailable -> ReFocusColors.errorSoft
         isOverLimit -> ReFocusColors.counterSurfaceOverLimit
         progress > 0.5f -> lerp(startColor, targetWarning, (cappedProgress - 0.5f) * 2f)
         else -> startColor
     }
     
-    val containerColor = backgroundColor.copy(alpha = 1.0f) // Forced 100% opacity
+    val isWaterBubbleAppearance = state.counterAppearance == com.reeltrak.app.domain.models.CounterAppearance.WATER_BUBBLE
+    val containerColor = if (isWaterBubbleAppearance) Color.Transparent else backgroundColor.copy(alpha = 1.0f)
     val borderColor = when {
-        state.isUpdateRequired -> ReFocusColors.error.copy(alpha = 0.8f)
+        state.isUpdateAvailable -> ReFocusColors.error.copy(alpha = 0.8f)
         isOverLimit -> ReFocusColors.counterBorderOverLimit
-        else -> ReFocusColors.counterBorder
+        progress >= 0.9f -> ReFocusColors.error.copy(alpha = 0.75f)
+        progress >= 0.75f -> ReFocusColors.warning.copy(alpha = 0.75f)
+        else -> if (isWaterBubbleAppearance) Color.White.copy(alpha = 0.6f) else ReFocusColors.counterBorder
     }
+    val cardBorder = if (isWaterBubbleAppearance) BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)) else BorderStroke(1.dp, borderColor)
+    val cardElevation = if (isWaterBubbleAppearance) 4.dp else 7.dp
+
     val contentColor = when {
-        state.isUpdateRequired -> ReFocusColors.error
+        state.isUpdateAvailable -> ReFocusColors.error
         isOverLimit -> ReFocusColors.warningText
         else -> ReFocusColors.counterTextPrimary
     }
     val labelColor = when {
-        state.isUpdateRequired -> ReFocusColors.error
+        state.isUpdateAvailable -> ReFocusColors.error
         isOverLimit -> ReFocusColors.warningText
         else -> ReFocusColors.counterTextSecondary
     }
@@ -595,20 +941,50 @@ fun FloatingIcon(
     )
 
     val reelsLabelAlpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (snapState == "CENTER") 0.7f else 0f,
+        targetValue = if (snapState == "LEFT" || snapState == "RIGHT") 0f else 0.7f,
         animationSpec = androidx.compose.animation.core.tween(durationMillis = 300),
         label = "label_alpha"
     )
 
     val yOffset by androidx.compose.animation.core.animateDpAsState(
-        targetValue = if (snapState == "CENTER") 0.dp else (-5).dp,
+        targetValue = if (snapState == "LEFT" || snapState == "RIGHT") (-5).dp else 0.dp,
         animationSpec = androidx.compose.animation.core.tween(durationMillis = 300),
         label = "y_offset"
+    )
+
+    val targetWidthDp = if (state.isUpdateAvailable) {
+        96
+    } else {
+        counterWidthDpForCount(state.count)
+    }
+    val counterWidth by androidx.compose.animation.core.animateDpAsState(
+        targetValue = targetWidthDp.dp,
+        animationSpec = androidx.compose.animation.core.tween(
+            durationMillis = 200,
+            easing = androidx.compose.animation.core.FastOutSlowInEasing
+        ),
+        label = "counter_width"
     )
     
     Card(
         modifier = Modifier
             .padding(12.dp)
+            .width(counterWidth)
+            .clip(CircleShape)
+            .drawBehind {
+                if (isWaterBubbleAppearance) {
+                    liquidGlassRenderer.draw(
+                        drawScope = this@drawBehind,
+                        physicsState = if (animateWater) physicsState else LiquidPhysicsState.REST
+                    )
+                } else if (animateWater) {
+                    liquidGlassRenderer.draw(
+                        drawScope = this@drawBehind,
+                        physicsState = physicsState,
+                        baseTint = if (state.counterAppearance == com.reeltrak.app.domain.models.CounterAppearance.DARK) Color(0x3038BDF8) else Color(0x2038BDF8)
+                    )
+                }
+            }
             .drawWithContent {
                 if (BuildConfig.DEBUG) {
                     Log.d(
@@ -631,8 +1007,11 @@ fun FloatingIcon(
                                 "[POINT_6_TOUCH_EVENT] Touch down detected at pos=${down.position}, current count=${state.count}"
                             )
                         }
+                        liquidPhysicsEngine.onPointerDown()
+                        physicsWakeChannel.trySend(Unit)
                         val startTime = System.currentTimeMillis()
                         val startPos = down.position
+                        var previousMotionTime = down.uptimeMillis
                         var isDrag = false
                         var clickCancelled = false
                         
@@ -646,7 +1025,17 @@ fun FloatingIcon(
                                 if (dist > touchSlop) {
                                     isDrag = true
                                     clickCancelled = true
+                                    isDragging = true
                                     val dragAmount = currentPos - pointerChange.previousPosition
+                                    val elapsed = (pointerChange.uptimeMillis - previousMotionTime).coerceAtLeast(1L)
+                                    val dtSeconds = elapsed / 1000f
+
+                                    if (animateWater && dragAmount.getDistance() > 0f) {
+                                        liquidPhysicsEngine.onPointerDrag(dragAmount.x, dragAmount.y, dtSeconds)
+                                        physicsWakeChannel.trySend(Unit)
+                                        previousMotionTime = pointerChange.uptimeMillis
+                                    }
+
                                     if (BuildConfig.DEBUG) {
                                         Log.d(
                                             "COUNTER_DIAG",
@@ -665,15 +1054,17 @@ fun FloatingIcon(
                                     val finalPos = pointerChange.position
                                     val finalDist = (finalPos - startPos).getDistance()
                                     if (duration < tapTimeout && finalDist < touchSlop) {
-                                        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        val intent = Intent(context, com.reeltrak.app.MainActivity::class.java).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                            putExtra("open_counter_appearance", true)
                                         }
-                                        if (intent != null) {
-                                            context.startActivity(intent)
-                                        }
+                                        context.startActivity(intent)
                                     }
                                 }
                                 if (isDrag) {
+                                    isDragging = false
+                                    liquidPhysicsEngine.onPointerRelease()
+                                    physicsWakeChannel.trySend(Unit)
                                     onDragEnd()
                                 }
                                 break
@@ -684,18 +1075,30 @@ fun FloatingIcon(
             },
         shape = CircleShape,
         colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, borderColor),
-        elevation = CardDefaults.cardElevation(defaultElevation = 7.dp)
+        border = cardBorder,
+        elevation = CardDefaults.cardElevation(defaultElevation = cardElevation)
     ) {
         Column(
             modifier = Modifier
-                .offset(x = contentOffset, y = yOffset)
-                .padding(horizontal = 18.dp, vertical = 7.dp),
+                .fillMaxWidth()
+                .offset {
+                    val lagXPx = if (animateWater && isWaterAppearance) {
+                        (-physicsState.velocityX * 0.0006f).coerceIn(-1.5f, 1.5f).dp.roundToPx()
+                    } else 0
+                    val lagYPx = if (animateWater && isWaterAppearance) {
+                        (-physicsState.velocityY * 0.0006f).coerceIn(-1.5f, 1.5f).dp.roundToPx()
+                    } else 0
+                    IntOffset(
+                        x = contentOffset.roundToPx() + lagXPx,
+                        y = yOffset.roundToPx() + lagYPx
+                    )
+                }
+                .padding(vertical = 7.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (state.isUpdateRequired) {
+            if (state.isUpdateAvailable) {
                 Text(
-                    text = "RE:FOCUS", 
+                    text = "ticks", 
                     style = MaterialTheme.typography.labelSmall, 
                     color = contentColor.copy(alpha = reelsLabelAlpha), 
                     fontWeight = FontWeight.Bold,
@@ -703,7 +1106,7 @@ fun FloatingIcon(
                     fontSize = 8.sp
                 )
                 Text(
-                    text = "UPDATE", 
+                    text = floatingCounterPrimaryText(isUpdateAvailable = true, count = state.count),
                     style = MaterialTheme.typography.titleMedium, 
                     fontSize = 14.sp,
                     color = contentColor, 
@@ -712,20 +1115,40 @@ fun FloatingIcon(
                 )
             } else {
                 Text(
-                    text = "REELS", 
+                    text = if (isOverLimit) "LIMIT" else "REELS", 
                     style = MaterialTheme.typography.labelSmall, 
                     color = labelColor.copy(alpha = reelsLabelAlpha), 
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.0.sp,
                     fontSize = 8.sp
                 )
-                Text(
-                    text = "${state.count}", 
-                    style = MaterialTheme.typography.titleLarge, 
-                    fontSize = 22.sp,
-                    color = contentColor, 
-                    fontWeight = FontWeight.ExtraBold
-                )
+                AnimatedContent(
+                    targetState = state.count,
+                    transitionSpec = {
+                        (slideInVertically(
+                            initialOffsetY = { fullHeight -> (fullHeight * 0.35f).toInt() },
+                            animationSpec = tween(durationMillis = 200)
+                        ) + fadeIn(
+                            animationSpec = tween(durationMillis = 200)
+                        )).togetherWith(
+                            slideOutVertically(
+                                targetOffsetY = { fullHeight -> (-fullHeight * 0.35f).toInt() },
+                                animationSpec = tween(durationMillis = 200)
+                            ) + fadeOut(
+                                animationSpec = tween(durationMillis = 100)
+                            )
+                        )
+                    },
+                    label = "floatingCounterAnim"
+                ) { count ->
+                    Text(
+                        text = floatingCounterPrimaryText(isUpdateAvailable = false, count = count),
+                        style = MaterialTheme.typography.titleLarge, 
+                        fontSize = 22.sp,
+                        color = contentColor, 
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
             }
         }
     }

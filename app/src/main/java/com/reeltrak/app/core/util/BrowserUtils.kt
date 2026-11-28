@@ -23,4 +23,32 @@ object BrowserUtils {
             Log.w(TAG, "Failed to launch external browser for URL: $url", e)
         }
     }
+
+    /**
+     * Opens the Google Play subscription management screen for this app's subscription,
+     * with safe fallback to general Play subscriptions.
+     */
+    fun openGooglePlaySubscriptions(context: Context, sku: String? = null, packageName: String = context.packageName) {
+        val specificUrl = if (!sku.isNullOrBlank()) {
+            "https://play.google.com/store/account/subscriptions?package=$packageName&sku=$sku"
+        } else {
+            "https://play.google.com/store/account/subscriptions?package=$packageName"
+        }
+        val fallbackUrl = "https://play.google.com/store/account/subscriptions"
+
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(specificUrl)).apply {
+                setPackage("com.android.vending")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to launch Play Store app directly, trying browser fallback", e)
+            try {
+                openUrl(context, specificUrl)
+            } catch (fallbackEx: Exception) {
+                openUrl(context, fallbackUrl)
+            }
+        }
+    }
 }

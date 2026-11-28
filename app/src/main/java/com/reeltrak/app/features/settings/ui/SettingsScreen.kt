@@ -1,9 +1,14 @@
 package com.reeltrak.app.features.settings.ui
 
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
@@ -11,12 +16,17 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.SmartDisplay
+import androidx.compose.material.icons.outlined.Subscriptions
 import androidx.compose.material.icons.outlined.Widgets
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.WaterDrop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -34,9 +44,9 @@ import com.reeltrak.app.features.settings.viewmodel.RestoreUiState
 import com.reeltrak.app.features.settings.viewmodel.SettingsViewModel
 
 /**
- * Re:Focus Intentional Settings Screen.
+ * Ticks Intentional Settings Screen.
  *
- * Design Language: "RE:FOCUS — Intentional Digital Discipline"
+ * Design Language: "Ticks — Intentional Digital Discipline"
  * Principles:
  * - Unified Grouped Containers with 3D Specular Highlight Borders
  * - Squircle Icon Tiles & Indented Hairlines
@@ -48,6 +58,7 @@ fun SettingsScreen(
     userData: UserAuthData,
     onSignOutClick: () -> Unit,
     onNavigateToLoginForUpgrade: () -> Unit = {},
+    onNavigateToSubscription: () -> Unit = {},
     onNavigateToPrivacy: () -> Unit = {},
     onNavigateToTerms: () -> Unit = {},
     onReplayTour: () -> Unit = {},
@@ -66,6 +77,7 @@ fun SettingsScreen(
     val isBackupRestricted by viewModel.isBackupRestricted.collectAsStateWithLifecycle()
     val nextEligibleBackupTimeMs by viewModel.nextEligibleBackupTimeMs.collectAsStateWithLifecycle()
     val restoreUiState by viewModel.restoreUiState.collectAsStateWithLifecycle()
+    val isRefreshingSubscription by viewModel.isRefreshingSubscription.collectAsStateWithLifecycle()
     var showRestoreConfirmationDialog by remember { mutableStateOf(false) }
 
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
@@ -101,8 +113,22 @@ fun SettingsScreen(
     }
 
     val counterThemeMode by viewModel.counterThemeMode.collectAsStateWithLifecycle()
+    val counterAppearance by viewModel.counterAppearance.collectAsStateWithLifecycle()
+    val waterBubbleEnabled by viewModel.waterBubbleEnabled.collectAsStateWithLifecycle()
+    var showCounterAppearance by remember { mutableStateOf(false) }
+    val initialShortcut = (LocalContext.current as? android.app.Activity)?.intent?.getBooleanExtra("open_counter_appearance", false) == true
+    LaunchedEffect(initialShortcut) { if (initialShortcut) showCounterAppearance = true }
+    LaunchedEffect(Unit) {
+        com.reeltrak.app.core.navigation.CounterNavigationChannel.openCounterAppearanceEvents.collect {
+            showCounterAppearance = true
+        }
+    }
+    val appThemeMode by viewModel.appThemeMode.collectAsStateWithLifecycle()
+    val isInstagramTrackingEnabled by viewModel.isInstagramTrackingEnabled.collectAsStateWithLifecycle()
+    val isYouTubeTrackingEnabled by viewModel.isYouTubeTrackingEnabled.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
-    ReFocusBrandTheme(darkTheme = false) {
+    ReFocusBrandTheme(themeMode = appThemeMode) {
         val colors = ReFocusTheme.colors
 
         Scaffold(
@@ -114,6 +140,15 @@ fun SettingsScreen(
                     .fillMaxSize()
                     .padding(paddingValues)
             ) {
+                if (showCounterAppearance) {
+                    CounterAppearanceSettingsScreen(
+                        appearance = counterAppearance,
+                        waterBubbleEnabled = waterBubbleEnabled,
+                        onBack = { showCounterAppearance = false },
+                        onAppearanceSelected = viewModel::setCounterAppearance,
+                        onWaterBubbleChanged = viewModel::setWaterBubbleEnabled
+                    )
+                } else {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -126,24 +161,182 @@ fun SettingsScreen(
                     accessState = accessState,
                     subscriptionInfo = subscriptionInfo,
                     remainingDurationMs = remainingDurationMs,
-                    onMembershipClick = { viewModel.openSubscriptionPaywall() }
+                    onMembershipClick = { onNavigateToSubscription() }
                 )
 
                 Spacer(modifier = Modifier.height(20.dp))
 
-                // 3. Dedicated Membership & Premium Surface
+                // 2. Dedicated Membership & Premium Surface
                 SettingsSectionHeader(title = "MEMBERSHIP")
                 Spacer(modifier = Modifier.height(6.dp))
                 MembershipSurface(
                     accessState = accessState,
                     subscriptionInfo = subscriptionInfo,
                     remainingDurationMs = remainingDurationMs,
-                    onManageOrUpgradeClick = { viewModel.openSubscriptionPaywall() }
+                    onManageOrUpgradeClick = { onNavigateToSubscription() }
                 )
+
+                // Subtle subscription sync option for self-service status recovery
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TextButton(
+                        onClick = {
+                            viewModel.restorePurchases { success, message ->
+                                Toast.makeText(
+                                    context,
+                                    message ?: if (success) "Subscription status updated." else "No active subscription found.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        enabled = !isRefreshingSubscription,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Sync,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = colors.textMuted
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isRefreshingSubscription) "Syncing subscription..." else "Sync subscription status",
+                            style = ReFocusTheme.Typography.SectionTitle.copy(
+                                fontSize = 12.sp,
+                                color = colors.textSecondary
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                // 3. User Preferences (Unified Grouped Container)
+                SettingsSectionHeader(title = "PREFERENCES")
+                Spacer(modifier = Modifier.height(6.dp))
+                SettingsGroupContainer {
+                    // Dedicated In-Line App Appearance Control: [ Light ] [ Dark ]
+                    AppearanceSettingControl(
+                        title = "App Appearance",
+                        subtitle = when (appThemeMode) {
+                            ThemeMode.SYSTEM -> "Application • Follow device setting"
+                            ThemeMode.LIGHT -> "Application • Light styling"
+                            ThemeMode.DARK -> "Application • Dark styling"
+                        },
+                        icon = Icons.Outlined.Palette,
+                        currentMode = appThemeMode,
+                        onSelectMode = { viewModel.setAppThemeMode(it) },
+                        showDivider = true
+                    )
+
+                    SettingsItemRow(
+                        title = "Counter Appearance",
+                        subtitle = when (counterAppearance) {
+                            com.reeltrak.app.domain.models.CounterAppearance.LIGHT -> "Light"
+                            com.reeltrak.app.domain.models.CounterAppearance.DARK -> "Dark"
+                            com.reeltrak.app.domain.models.CounterAppearance.WATER_BUBBLE -> "Water Bubble / Glass"
+                        },
+                        icon = Icons.Outlined.Widgets,
+                        onClick = { showCounterAppearance = true },
+                        showDivider = true
+                    )
+                    // Platform Tracking: Instagram Reels
+                    SettingsItemRow(
+                        title = "Instagram Reels",
+                        subtitle = "Track scroll sessions and count reels in Instagram",
+                        icon = Icons.Outlined.SmartDisplay,
+                        showDivider = true,
+                        trailing = {
+                            Switch(
+                                checked = isInstagramTrackingEnabled,
+                                onCheckedChange = { isChecked ->
+                                    if (!isChecked && !isYouTubeTrackingEnabled) {
+                                        Toast.makeText(
+                                            context,
+                                            "At least one platform must remain active for tracking.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        viewModel.setInstagramTrackingEnabled(isChecked)
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = colors.textInverse,
+                                    checkedTrackColor = colors.accentLime,
+                                    uncheckedThumbColor = colors.textMuted,
+                                    uncheckedTrackColor = colors.surfaceSoft
+                                )
+                            )
+                        }
+                    )
+
+                    // Platform Tracking: YouTube Shorts
+                    SettingsItemRow(
+                        title = "YouTube Shorts",
+                        subtitle = "Track scroll sessions and count shorts in YouTube",
+                        icon = Icons.Outlined.Subscriptions,
+                        showDivider = true,
+                        trailing = {
+                            Switch(
+                                checked = isYouTubeTrackingEnabled,
+                                onCheckedChange = { isChecked ->
+                                    if (!isChecked && !isInstagramTrackingEnabled) {
+                                        Toast.makeText(
+                                            context,
+                                            "At least one platform must remain active for tracking.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        viewModel.setYouTubeTrackingEnabled(isChecked)
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = colors.textInverse,
+                                    checkedTrackColor = colors.accentLime,
+                                    uncheckedThumbColor = colors.textMuted,
+                                    uncheckedTrackColor = colors.surfaceSoft
+                                )
+                            )
+                        }
+                    )
+
+                    // Notifications Switch
+                    SettingsItemRow(
+                        title = "Notifications",
+                        subtitle = "Daily progress alerts and limit warnings",
+                        icon = Icons.Outlined.Notifications,
+                        showDivider = true,
+                        trailing = {
+                            Switch(
+                                checked = notificationsEnabled,
+                                onCheckedChange = { viewModel.setNotificationsEnabled(it) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = colors.textInverse,
+                                    checkedTrackColor = colors.accentLime,
+                                    uncheckedThumbColor = colors.textMuted,
+                                    uncheckedTrackColor = colors.surfaceSoft
+                                )
+                            )
+                        }
+                    )
+
+                    // Feature Guide / Revisit Walkthrough
+                    SettingsItemRow(
+                        title = "Feature Guide",
+                        subtitle = "Revisit the quick dashboard walkthrough anytime",
+                        icon = Icons.Outlined.Security,
+                        onClick = onReplayTour,
+                        showDivider = false
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(28.dp))
 
-                // 3. Cloud Data Backup & Restore
+                // 4. Cloud Data Backup & Restore
                 SettingsSectionHeader(title = "BACKUP & RESTORE")
                 Spacer(modifier = Modifier.height(6.dp))
                 SettingsGroupContainer {
@@ -160,7 +353,7 @@ fun SettingsScreen(
                             if (hasActiveEntitlement) {
                                 viewModel.performBackup()
                             } else {
-                                viewModel.openSubscriptionPaywall()
+                                onNavigateToSubscription()
                             }
                         },
                         showDivider = true
@@ -174,48 +367,10 @@ fun SettingsScreen(
                             if (hasActiveEntitlement) {
                                 showRestoreConfirmationDialog = true
                             } else {
-                                viewModel.openSubscriptionPaywall()
+                                onNavigateToSubscription()
                             }
                         },
                         showDivider = false
-                    )
-                }
-                Spacer(modifier = Modifier.height(28.dp))
-
-                // 4. User Preferences (Unified Grouped Container)
-                SettingsSectionHeader(title = "PREFERENCES")
-                Spacer(modifier = Modifier.height(6.dp))
-                SettingsGroupContainer {
-                    // Dedicated In-Line Counter Appearance Control: [ Light ] [ Dark ]
-                    AppearanceSettingControl(
-                        title = "Counter Appearance",
-                        subtitle = when (counterThemeMode) {
-                            ThemeMode.LIGHT -> "Overlay counter • Light styling"
-                            ThemeMode.DARK -> "Overlay counter • Dark styling"
-                        },
-                        icon = Icons.Outlined.Widgets,
-                        currentMode = counterThemeMode,
-                        onSelectMode = { viewModel.setCounterThemeMode(it) },
-                        showDivider = true
-                    )
-
-                    SettingsItemRow(
-                        title = "Notifications",
-                        subtitle = "Daily usage alerts and limit threshold warnings",
-                        icon = Icons.Outlined.Notifications,
-                        showDivider = false,
-                        trailing = {
-                            Switch(
-                                checked = notificationsEnabled,
-                                onCheckedChange = { viewModel.setNotificationsEnabled(it) },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = colors.textInverse,
-                                    checkedTrackColor = colors.accentLime,
-                                    uncheckedThumbColor = colors.textMuted,
-                                    uncheckedTrackColor = colors.surfaceSoft
-                                )
-                            )
-                        }
                     )
                 }
 
@@ -270,7 +425,7 @@ fun SettingsScreen(
 
                 // 7. Subtle technical metadata footer
                 Text(
-                    text = "v1.0.1 • Re:Focus",
+                    text = "v${com.reeltrak.app.BuildConfig.VERSION_NAME} • ticks",
                     style = ReFocusTheme.Typography.Metadata.copy(
                         color = colors.inkMuted,
                         fontSize = 11.sp
@@ -282,7 +437,9 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
-            ReFocusTopBar(
+                }
+
+            if (!showCounterAppearance) ReFocusTopBar(
                 title = "Settings",
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -295,4 +452,189 @@ fun SettingsScreen(
         }
     }
 }
+}
+
+
+@Composable
+private fun CounterAppearanceSettingsScreen(
+    appearance: com.reeltrak.app.domain.models.CounterAppearance,
+    waterBubbleEnabled: Boolean,
+    onBack: () -> Unit,
+    onAppearanceSelected: (com.reeltrak.app.domain.models.CounterAppearance) -> Unit,
+    onWaterBubbleChanged: (Boolean) -> Unit
+) {
+    val colors = ReFocusTheme.colors
+    BackHandler(onBack = onBack)
+    Column(
+        Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp)
+    ) {
+        Spacer(Modifier.height(8.dp))
+        TextButton(
+            onClick = onBack,
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back to Settings",
+                tint = colors.accentText,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "Settings",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.accentText
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text("Counter Appearance", style = MaterialTheme.typography.headlineSmall, color = colors.inkPrimary)
+        Spacer(Modifier.height(8.dp))
+        Text("Choose how the floating counter looks.", color = colors.inkSecondary)
+        Spacer(Modifier.height(22.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val isDarkAppearance = appearance == com.reeltrak.app.domain.models.CounterAppearance.DARK
+            val isGlassAppearance = appearance == com.reeltrak.app.domain.models.CounterAppearance.WATER_BUBBLE
+            
+            // Outer ambient glow if water bubble movement is active
+            if (waterBubbleEnabled) {
+                Box(
+                    modifier = Modifier
+                        .size(136.dp)
+                        .clip(androidx.compose.foundation.shape.CircleShape)
+                        .background(
+                            androidx.compose.ui.graphics.Brush.radialGradient(
+                                colors = listOf(
+                                    if (isDarkAppearance) Color(0x4038BDF8) else Color(0x3038BDF8),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                )
+            }
+
+            Surface(
+                modifier = Modifier
+                    .size(120.dp),
+                shape = androidx.compose.foundation.shape.CircleShape,
+                color = when {
+                    isGlassAppearance -> Color(0x408DDFFF)
+                    isDarkAppearance -> Color(0xFF1E2024)
+                    else -> Color(0xFFF8F9FA)
+                },
+                border = androidx.compose.foundation.BorderStroke(
+                    width = if (isGlassAppearance) 1.5.dp else 1.dp,
+                    color = when {
+                        isGlassAppearance -> Color.White.copy(alpha = 0.75f)
+                        isDarkAppearance -> Color(0x33FFFFFF)
+                        else -> Color(0x22000000)
+                    }
+                ),
+                shadowElevation = if (isGlassAppearance) 4.dp else 8.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (waterBubbleEnabled) {
+                        // Fluid motion wave indicator
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.White.copy(alpha = if (isDarkAppearance) 0.08f else 0.18f),
+                                            if (isDarkAppearance) Color(0x2038BDF8) else Color(0x247DD3FC)
+                                        )
+                                    )
+                                )
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "Ticks",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.sp,
+                            color = when {
+                                isDarkAppearance -> Color(0xFF94A3B8)
+                                isGlassAppearance -> Color(0xFF0369A1)
+                                else -> Color(0xFF64748B)
+                            }
+                        )
+                        Text(
+                            text = "24",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 28.sp,
+                            color = when {
+                                isDarkAppearance -> Color.White
+                                isGlassAppearance -> Color(0xFF0C4A6E)
+                                else -> Color(0xFF0F172A)
+                            }
+                        )
+                        if (waterBubbleEnabled) {
+                            Text(
+                                text = "Dynamic Water",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isDarkAppearance) Color(0xFF38BDF8) else Color(0xFF0284C7)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(22.dp))
+        SettingsGroupContainer {
+            listOf(
+                com.reeltrak.app.domain.models.CounterAppearance.LIGHT to "Light",
+                com.reeltrak.app.domain.models.CounterAppearance.DARK to "Dark",
+                com.reeltrak.app.domain.models.CounterAppearance.WATER_BUBBLE to "Water Bubble / Glass"
+            ).forEachIndexed { index, (option, label) ->
+                val isWaterOption = (option == com.reeltrak.app.domain.models.CounterAppearance.WATER_BUBBLE)
+                SettingsItemRow(
+                    title = label,
+                    subtitle = if (isWaterOption) "Translucent optical glass styling" else null,
+                    onClick = {
+                        onAppearanceSelected(option)
+                    },
+                    showDivider = index < 2,
+                    trailing = {
+                        RadioButton(
+                            selected = appearance == option,
+                            onClick = {
+                                onAppearanceSelected(option)
+                            }
+                        )
+                    }
+                )
+            }
+            SettingsItemRow(
+                title = "Water Bubble Movement",
+                subtitle = "Liquid movement, deformation and droplets across all counter appearances",
+                icon = Icons.Outlined.WaterDrop,
+                onClick = {
+                    onWaterBubbleChanged(!waterBubbleEnabled)
+                },
+                showDivider = false,
+                trailing = {
+                    Switch(
+                        checked = waterBubbleEnabled,
+                        onCheckedChange = { targetState ->
+                            onWaterBubbleChanged(targetState)
+                        }
+                    )
+                }
+            )
+        }
+        Spacer(Modifier.height(104.dp))
+    }
 }

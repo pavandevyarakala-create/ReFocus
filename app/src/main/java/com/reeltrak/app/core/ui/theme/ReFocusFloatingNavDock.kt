@@ -2,7 +2,7 @@ package com.reeltrak.app.core.ui.theme
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -25,7 +26,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -34,6 +37,7 @@ import androidx.compose.ui.unit.sp
 /**
  * Navigation destination specification for the floating dock.
  */
+@Immutable
 data class NavDockItem(
     val title: String,
     val selectedIcon: ImageVector,
@@ -68,20 +72,22 @@ fun ReFocusFloatingNavDock(
     modifier: Modifier = Modifier
 ) {
     val colors = ReFocusTheme.colors
-    val dockShape = RoundedCornerShape(999.dp)
+    val dockShape = remember { RoundedCornerShape(999.dp) }
 
     // Layer 1 & 2: Ambient and Contact Shadows
     val ambientShadowColor = colors.shadowAmbient
     val contactShadowColor = colors.shadowSpot
 
     // Layer 3: Main Dock Material Gradient
-    val dockBackgroundBrush = when {
-        colors.isDark -> Brush.verticalGradient(
-            listOf(colors.surfaceFloating, colors.surface)
-        )
-        else -> Brush.verticalGradient(
-            listOf(colors.surface, colors.background)
-        )
+    val dockBackgroundBrush = remember(colors) {
+        when {
+            colors.isDark -> Brush.verticalGradient(
+                listOf(colors.surfaceFloating, colors.surface)
+            )
+            else -> Brush.verticalGradient(
+                listOf(colors.surface, colors.background)
+            )
+        }
     }
 
     Box(
@@ -115,34 +121,39 @@ fun ReFocusFloatingNavDock(
             val itemCount = items.size.coerceAtLeast(1)
             val tabWidth = maxWidth / itemCount
             val clampedIndex = selectedIndex.coerceIn(0, itemCount - 1)
+            val tabWidthPx = with(LocalDensity.current) { tabWidth.toPx() }
 
-            // Smooth physical gliding offset for the elevated selected capsule
-            val indicatorOffset by animateDpAsState(
-                targetValue = tabWidth * clampedIndex,
+            // Smooth physical gliding offset for the elevated selected capsule (render-layer only)
+            val indicatorOffsetPx by animateFloatAsState(
+                targetValue = tabWidthPx * clampedIndex,
                 animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
                 label = "dockIndicatorOffset"
             )
 
-            val capsuleShape = RoundedCornerShape(999.dp)
+            val capsuleShape = dockShape
 
             // Elevated active capsule: Luminous lime physical control rising from the dock
-            val capsuleBgBrush = Brush.verticalGradient(
-                listOf(colors.accentHighlight, colors.accentPressed)
-            )
-
-            val capsuleBorder = BorderStroke(
-                1.dp,
+            val capsuleBgBrush = remember(colors) {
                 Brush.verticalGradient(
-                    listOf(colors.specularHighlight, colors.borderSubtle)
+                    listOf(colors.accentHighlight, colors.accentPressed)
                 )
-            )
+            }
+
+            val capsuleBorder = remember(colors) {
+                BorderStroke(
+                    1.dp,
+                    Brush.verticalGradient(
+                        listOf(colors.specularHighlight, colors.borderSubtle)
+                    )
+                )
+            }
 
             val capsuleShadowColor = if (colors.isDark) colors.shadowSpot else colors.shadowAccent
 
             // The elevated sliding capsule with physical rise
             Box(
                 modifier = Modifier
-                    .offset(x = indicatorOffset)
+                    .graphicsLayer { translationX = indicatorOffsetPx }
                     .width(tabWidth)
                     .fillMaxHeight()
                     .padding(horizontal = 3.dp, vertical = 3.dp)
@@ -168,7 +179,7 @@ fun ReFocusFloatingNavDock(
 
                     val animatedIconColor by animateColorAsState(
                         targetValue = when {
-                            isSelected -> colors.textInverse // High-contrast charcoal on lime capsule
+                            isSelected -> colors.onAccent // High-contrast dark ink on lime capsule
                             colors.isDark -> colors.textPrimary // Warm-white icons in dark mode dock
                             else -> colors.iconSecondary // Charcoal icons in light mode dock
                         },
@@ -178,7 +189,7 @@ fun ReFocusFloatingNavDock(
 
                     val animatedTextColor by animateColorAsState(
                         targetValue = when {
-                            isSelected -> colors.textInverse // High-contrast charcoal label on lime
+                            isSelected -> colors.onAccent // High-contrast dark ink label on lime
                             colors.isDark -> colors.textSecondary // Muted warm-white label in dark mode
                             else -> colors.textMuted // Muted label in light mode
                         },

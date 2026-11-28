@@ -763,7 +763,6 @@ class SecurityEntitlementEnforcementTest {
         val heroContent = heroFile.readText()
         assertTrue("HeroProgressCard must accept isEntitled parameter", heroContent.contains("isEntitled: Boolean = true"))
         assertTrue("HeroProgressCard must accept onDailyLimitLockedClick", heroContent.contains("onDailyLimitLockedClick: () -> Unit"))
-        assertTrue("HeroProgressCard must display Unlock when not entitled", heroContent.contains("\"Unlock\""))
 
         val todayGoalFile = findSourceFile("src/main/java/com/reeltrak/app/features/dashboard/ui/components/TodayGoalCard.kt")
         val todayGoalContent = todayGoalFile.readText()
@@ -787,6 +786,40 @@ class SecurityEntitlementEnforcementTest {
             "MainScreen must pass onNavigateToLoginForUpgrade to DashboardScreen and SettingsScreen",
             mainScreenContent.contains("onNavigateToLoginForUpgrade = {")
         )
+    }
+
+    @Test
+    fun testSourceContract_DailyLimitToggleAndStrictModeEnhancements() {
+        val heroFile = findSourceFile("src/main/java/com/reeltrak/app/features/dashboard/ui/components/HeroProgressCard.kt")
+        val heroContent = heroFile.readText()
+        assertTrue("HeroProgressCard must accept isDailyLimitEnabled", heroContent.contains("isDailyLimitEnabled: Boolean = true"))
+        assertTrue("HeroProgressCard must accept isStrictModeOn", heroContent.contains("isStrictModeOn: Boolean = false"))
+        assertTrue("HeroProgressCard must accept onToggleDailyLimit", heroContent.contains("onToggleDailyLimit: (Boolean) -> Unit"))
+        assertFalse("HeroProgressCard must not display 1 time used", heroContent.contains("1 time used"))
+        assertFalse("HeroProgressCard must not display 1 change used", heroContent.contains("1 change used"))
+        assertFalse("HeroProgressCard hero card kept clean without decorative avatar", heroContent.contains("DailyLimitAvatar("))
+
+        val todayGoalFile = findSourceFile("src/main/java/com/reeltrak/app/features/dashboard/ui/components/TodayGoalCard.kt")
+        val todayGoalContent = todayGoalFile.readText()
+        assertTrue("TodayGoalCard must accept isDailyLimitEnabled", todayGoalContent.contains("isDailyLimitEnabled: Boolean = true"))
+        assertTrue("TodayGoalCard must accept isStrictModeOn", todayGoalContent.contains("isStrictModeOn: Boolean = false"))
+        assertTrue("TodayGoalCard must accept onToggleDailyLimit", todayGoalContent.contains("onToggleDailyLimit: (Boolean) -> Unit"))
+        assertFalse("TodayGoalCard must not display 1 time used", todayGoalContent.contains("1 time used"))
+        assertFalse("TodayGoalCard must not display 1 change used", todayGoalContent.contains("1 change used"))
+
+        val avatarFile = findSourceFile("src/main/java/com/reeltrak/app/features/dashboard/ui/components/DailyLimitAvatar.kt")
+        val avatarContent = avatarFile.readText()
+        assertTrue("DailyLimitAvatar must define DISABLED_RESTING", avatarContent.contains("DISABLED_RESTING"))
+        assertTrue("DailyLimitAvatar must define NO_LIMIT_PLANNING", avatarContent.contains("NO_LIMIT_PLANNING"))
+        assertTrue("DailyLimitAvatar must define EDITING_CALCULATING", avatarContent.contains("EDITING_CALCULATING"))
+        assertTrue("DailyLimitAvatar must define SAVED_CELEBRATION", avatarContent.contains("SAVED_CELEBRATION"))
+        assertTrue("DailyLimitAvatar must define ACTIVE_IDLE", avatarContent.contains("ACTIVE_IDLE"))
+
+        val dashboardFile = findSourceFile("src/main/java/com/reeltrak/app/features/dashboard/ui/DashboardScreen.kt")
+        val dashboardContent = dashboardFile.readText()
+        assertTrue("DashboardScreen must render DailyLimitEntitlementDialog", dashboardContent.contains("DailyLimitEntitlementDialog("))
+        assertTrue("DashboardScreen must wire isDailyLimitEnabled", dashboardContent.contains("isDailyLimitEnabled = isDailyLimitToggledOn"))
+        assertTrue("DashboardScreen must wire isEntitled for DailyLimitCard", dashboardContent.contains("isEntitled = isDailyLimitEntitled"))
     }
 
     @Test

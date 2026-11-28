@@ -34,10 +34,10 @@ import com.reeltrak.app.domain.models.SubscriptionInfo
  * Centrally displayed full-screen Locked State screen when the user's trial or paid subscription has expired
  * or when a Razorpay test account needs to complete the test payment.
  *
- * Re:Focus Editorial Locked Shell:
+ * Ticks Editorial Locked Shell:
  * - Ambient radial lime backdrop
  * - 3D Focus Aperture motif
- * - Tactile Re:Focus Floating Pill CTA
+ * - Tactile Ticks Floating Pill CTA
  * - Cohesive neutral + lime palette
  */
 @Composable
@@ -84,7 +84,7 @@ fun LockedAppScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "RE:FOCUS",
+                            text = "ticks",
                             style = ReFocusTheme.Typography.BrandTag.copy(
                                 color = colors.textMuted
                             )
@@ -146,7 +146,7 @@ fun LockedAppScreen(
                     text = if (isTesterAccount) {
                         "Complete Review Payment"
                     } else {
-                        "Discipline Reclaimed."
+                        "Keep Your Balance"
                     },
                     style = ReFocusTheme.Typography.EditorialHeader.copy(
                         fontSize = 28.sp,
@@ -163,9 +163,9 @@ fun LockedAppScreen(
                 // Supporting Text
                 Text(
                     text = if (isTesterAccount) {
-                        "You're using the Re:Focus review account. Complete the ₹79 Razorpay test transaction to unlock the app."
+                        "You're using the Ticks review account. Complete the Razorpay test transaction to unlock the app."
                     } else {
-                        "Your trial period has concluded. Start monthly membership to keep automatic feed halting and unhackable limits."
+                        "Your introductory access has ended. Continue with Ticks Premium to keep Ticks Strict Mode, detailed analytics, and cloud backups."
                     },
                     style = ReFocusTheme.Typography.Body.copy(
                         fontSize = 13.5.sp,
@@ -204,7 +204,7 @@ fun LockedAppScreen(
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = if (isTesterAccount) "Razorpay Test Sandbox" else "Full Re:Focus Pro Protection",
+                                    text = if (isTesterAccount) "Razorpay Test Sandbox" else "Full Ticks Premium Access",
                                     style = ReFocusTheme.Typography.Body.copy(
                                         fontSize = 12.sp,
                                         color = colors.textSecondary
@@ -212,23 +212,32 @@ fun LockedAppScreen(
                                 )
                             }
 
-                            Row(verticalAlignment = Alignment.Bottom) {
-                                Text(
-                                    text = "₹79",
-                                    style = ReFocusTheme.Typography.BigMetric.copy(
-                                        fontSize = 32.sp,
-                                        lineHeight = 32.sp,
-                                        color = colors.textPrimary
+                            Column(horizontalAlignment = Alignment.End) {
+                                Row(verticalAlignment = Alignment.Bottom) {
+                                    Text(
+                                        text = "₹39",
+                                        style = ReFocusTheme.Typography.BigMetric.copy(
+                                            fontSize = 32.sp,
+                                            lineHeight = 32.sp,
+                                            color = colors.textPrimary
+                                        )
                                     )
-                                )
+                                    Text(
+                                        text = " / month",
+                                        style = ReFocusTheme.Typography.Body.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = colors.textSecondary
+                                        ),
+                                        modifier = Modifier.padding(bottom = 2.dp)
+                                    )
+                                }
                                 Text(
-                                    text = " / mo",
+                                    text = "Cancel anytime in Settings",
                                     style = ReFocusTheme.Typography.Body.copy(
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = colors.textSecondary
-                                    ),
-                                    modifier = Modifier.padding(bottom = 2.dp)
+                                        fontSize = 11.sp,
+                                        color = colors.textMuted
+                                    )
                                 )
                             }
                         }
@@ -264,7 +273,7 @@ fun LockedAppScreen(
                                 text = if (isTesterAccount) {
                                     "No real money will be charged (test mode)"
                                 } else {
-                                    "Automatic feed interruption & strict anti-bypass"
+                                    "Ticks Strict Mode auto-exit, streaks, and analytics"
                                 },
                                 style = ReFocusTheme.Typography.Body.copy(
                                     fontSize = 12.sp,
@@ -285,8 +294,8 @@ fun LockedAppScreen(
             ) {
                 // Primary Action Button: ReFocusFloatingPillCta
                 ReFocusFloatingPillCta(
-                    text = if (isTesterAccount) "CONTINUE TEST CHECKOUT" else "START MEMBERSHIP",
-                    priceTag = "₹79 / MO",
+                    text = if (isTesterAccount) "Continue test checkout" else "Start 7-day intro access",
+                    priceTag = "₹2 today",
                     onClick = onSubscribeClick,
                     height = 56.dp
                 )
@@ -307,13 +316,12 @@ fun LockedAppScreen(
                 // Trust reassurance footnote
                 Text(
                     text = if (isTesterAccount) {
-                        "REVIEW ACCOUNT • RAZORPAY TEST ENVIRONMENT"
+                        "Review account • Razorpay test environment"
                     } else {
-                        "SECURE 256-BIT CHECKOUT POWERED BY RAZORPAY • CANCEL ANYTIME"
+                        "₹2 for 7 days, then ₹39/mo (or ₹19/mo promo) • Cancel anytime in Settings"
                     },
-                    style = ReFocusTheme.Typography.SectionTitle.copy(
-                        fontSize = 9.5.sp,
-                        letterSpacing = 1.1.sp,
+                    style = ReFocusTheme.Typography.Body.copy(
+                        fontSize = 12.sp,
                         color = colors.textMuted
                     ),
                     textAlign = TextAlign.Center

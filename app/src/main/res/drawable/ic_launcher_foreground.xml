@@ -1,0 +1,61 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    
+    <!-- Outer Precision Chronometer Bezel -->
+    <path
+        android:strokeWidth="2"
+        android:strokeColor="#1DB954"
+        android:strokeAlpha="0.8"
+        android:pathData="M 54,20 A 34,34 0 1 1 53.99,20" />
+
+    <!-- 12-Hour Chronometer Precision Major Tick Marks -->
+    <path
+        android:strokeWidth="2.5"
+        android:strokeColor="#1DB954"
+        android:strokeLineCap="round"
+        android:pathData="M 54,22 L 54,28" />
+    <path
+        android:strokeWidth="2.5"
+        android:strokeColor="#1DB954"
+        android:strokeLineCap="round"
+        android:pathData="M 86,54 L 80,54" />
+    <path
+        android:strokeWidth="2.5"
+        android:strokeColor="#1DB954"
+        android:strokeLineCap="round"
+        android:pathData="M 54,86 L 54,80" />
+    <path
+        android:strokeWidth="2.5"
+        android:strokeColor="#1DB954"
+        android:strokeLineCap="round"
+        android:pathData="M 22,54 L 28,54" />
+
+    <!-- Minor Precision Sub-division Ticks (30 deg intervals) -->
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 71,29.3 L 68.5,33.6" />
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 83.4,41.7 L 79.1,44.2" />
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 83.4,66.3 L 79.1,63.8" />
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 71,78.7 L 68.5,74.4" />
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 37,78.7 L 39.5,74.4" />
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 24.6,66.3 L 28.9,63.8" />
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 24.6,41.7 L 28.9,44.2" />
+    <path android:strokeWidth="1.2" android:strokeColor="#B3B3B3" android:strokeLineCap="round" android:pathData="M 37,29.3 L 39.5,33.6" />
+
+    <!-- Inner Core Dial Backing -->
+    <path
+        android:fillColor="#181818"
+        android:strokeWidth="1"
+        android:strokeColor="#2E2E2E"
+        android:pathData="M 54,34 A 20,20 0 1 1 53.99,34" />
+
+    <!-- Authentic Ticks Check/Mark Symbol in Brand Green -->
+    <path
+        android:strokeWidth="4"
+        android:strokeColor="#1DB954"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 44,55 L 51,63 L 65,47" />
+        
+</vector>

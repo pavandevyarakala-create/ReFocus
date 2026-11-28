@@ -90,41 +90,19 @@ class AccountRepositoryImpl @Inject constructor(
 
                 val registration = docRef.addSnapshotListener { snapshot: DocumentSnapshot?, error ->
                     if (error != null) {
-                        Log.w(TAG, "Account access info snapshot error for $uid: ${error.message}")
+                        Log.w(TAG, "Account access info snapshot error: ${error.javaClass.simpleName}")
                         return@addSnapshotListener
                     }
 
                     if (snapshot != null && snapshot.exists()) {
-                        val statusStr = snapshot.getString("accountStatus")
-                        val typeStr = snapshot.getString("accountType")
-                        val status = AccountStatus.fromString(statusStr)
-                        val type = AccountType.fromString(typeStr)
-                        val scheduledFor = try {
-                            snapshot.getDate("deletionScheduledFor")?.time
-                                ?: snapshot.getLong("deletionScheduledFor")
-                        } catch (e: Exception) {
-                            snapshot.getLong("deletionScheduledFor")
-                        }
-                        val requestedAt = try {
-                            snapshot.getDate("deletionRequestedAt")?.time
-                                ?: snapshot.getLong("deletionRequestedAt")
-                        } catch (e: Exception) {
-                            snapshot.getLong("deletionRequestedAt")
-                        }
-                        val info = AccountAccessInfo(
-                            accountStatus = status,
-                            accountType = type,
-                            deletionScheduledFor = scheduledFor,
-                            deletionRequestedAt = requestedAt,
-                            isLoading = false
-                        )
+                        val info = parseAccountAccessInfo(snapshot)
                         val isFromCache = snapshot.metadata.isFromCache
                         if (!isFromCache) {
                             lastServerVerifiedInfo = info
                             lastServerVerifiedUid = uid
                             lastServerVerifiedElapsedRealtime = android.os.SystemClock.elapsedRealtime()
                         }
-                        Log.d(TAG, "Real-time accountAccessInfo update for $uid: status=$status, type=$type, scheduledFor=$scheduledFor, isFromCache=$isFromCache")
+                        Log.d(TAG, "Real-time accountAccessInfo update: status=${info.accountStatus}, type=${info.accountType}, isFromCache=$isFromCache")
                         trySend(info)
                     } else {
                         val isFromCache = snapshot?.metadata?.isFromCache ?: false
@@ -157,10 +135,52 @@ class AccountRepositoryImpl @Inject constructor(
      */
     override val accountStatus: Flow<AccountStatus> = accountAccessInfo.map { it.accountStatus }.distinctUntilChanged()
 
+    private fun parseAccountAccessInfo(snapshot: DocumentSnapshot): AccountAccessInfo {
+        if (!snapshot.exists()) return AccountAccessInfo.DEFAULT
+        val status = AccountStatus.fromString(snapshot.getString("accountStatus"))
+        val type = AccountType.fromString(snapshot.getString("accountType"))
+        val scheduledFor = try {
+            snapshot.getDate("deletionScheduledFor")?.time
+                ?: snapshot.getLong("deletionScheduledFor")
+        } catch (_: Exception) {
+            snapshot.getLong("deletionScheduledFor")
+        }
+        val requestedAt = try {
+            snapshot.getDate("deletionRequestedAt")?.time
+                ?: snapshot.getLong("deletionRequestedAt")
+        } catch (_: Exception) {
+            snapshot.getLong("deletionRequestedAt")
+        }
+        return AccountAccessInfo(
+            accountStatus = status,
+            accountType = type,
+            deletionScheduledFor = scheduledFor,
+            deletionRequestedAt = requestedAt,
+            isLoading = false
+        )
+    }
+
+    override suspend fun getCachedAccountAccessInfo(userId: String): AccountAccessInfo? = withContext(Dispatchers.IO) {
+        if (lastServerVerifiedUid == userId && lastServerVerifiedInfo != null) {
+            return@withContext lastServerVerifiedInfo
+        }
+        try {
+            val snapshot = firestore.collection("users")
+                .document(userId)
+                .collection("account")
+                .document("status")
+                .get(Source.CACHE)
+                .await()
+            if (snapshot.exists()) parseAccountAccessInfo(snapshot) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     override suspend fun checkAccountAccessInfo(userId: String): Result<AccountAccessInfo> = withContext(Dispatchers.IO) {
         val currentElapsed = android.os.SystemClock.elapsedRealtime()
         if (lastServerVerifiedUid == userId && lastServerVerifiedInfo != null && (currentElapsed - lastServerVerifiedElapsedRealtime) < 15_000L) {
-            Log.d(TAG, "Reusing fresh server-verified accountAccessInfo for $userId (elapsed: ${currentElapsed - lastServerVerifiedElapsedRealtime}ms)")
+            Log.d(TAG, "Reusing fresh server-verified accountAccessInfo (elapsed: ${currentElapsed - lastServerVerifiedElapsedRealtime}ms)")
             return@withContext Result.success(lastServerVerifiedInfo!!)
         }
 
@@ -175,29 +195,7 @@ class AccountRepositoryImpl @Inject constructor(
             }
 
             if (snapshot.exists()) {
-                val statusStr = snapshot.getString("accountStatus")
-                val typeStr = snapshot.getString("accountType")
-                val status = AccountStatus.fromString(statusStr)
-                val type = AccountType.fromString(typeStr)
-                val scheduledFor = try {
-                    snapshot.getDate("deletionScheduledFor")?.time
-                        ?: snapshot.getLong("deletionScheduledFor")
-                } catch (e: Exception) {
-                    snapshot.getLong("deletionScheduledFor")
-                }
-                val requestedAt = try {
-                    snapshot.getDate("deletionRequestedAt")?.time
-                        ?: snapshot.getLong("deletionRequestedAt")
-                } catch (e: Exception) {
-                    snapshot.getLong("deletionRequestedAt")
-                }
-                val info = AccountAccessInfo(
-                    accountStatus = status,
-                    accountType = type,
-                    deletionScheduledFor = scheduledFor,
-                    deletionRequestedAt = requestedAt,
-                    isLoading = false
-                )
+                val info = parseAccountAccessInfo(snapshot)
                 val isFromCache = snapshot.metadata.isFromCache
                 if (!isFromCache) {
                     lastServerVerifiedInfo = info
@@ -217,8 +215,7 @@ class AccountRepositoryImpl @Inject constructor(
         } catch (e: Exception) {
             val projectId = try { firestore.app.options.projectId } catch (_: Exception) { "unknown" }
             val firestoreCode = (e as? com.google.firebase.firestore.FirebaseFirestoreException)?.code?.name ?: "N/A"
-            val sanitizedUid = if (userId.length > 6) "${userId.take(3)}...${userId.takeLast(3)}" else "***"
-            Log.e(TAG, "checkAccountAccessInfo failed: projectId=$projectId, firestoreCode=$firestoreCode, exception=[${e.javaClass.simpleName}] ${e.message}, uid=$sanitizedUid", e)
+            Log.e(TAG, "checkAccountAccessInfo failed: projectId=$projectId, firestoreCode=$firestoreCode, exception=${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }
@@ -263,7 +260,7 @@ class AccountRepositoryImpl @Inject constructor(
                 Result.failure(Exception("Server did not return a valid deletion schedule timestamp"))
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to request account deletion", e)
+            Log.e(TAG, "Failed to request account deletion: ${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }
@@ -285,7 +282,7 @@ class AccountRepositoryImpl @Inject constructor(
             }
             Result.success(Unit)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to cancel account deletion", e)
+            Log.e(TAG, "Failed to cancel account deletion: ${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }

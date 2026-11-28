@@ -41,11 +41,13 @@ interface DailyReelDataDao {
     ): ReelTransitionWriteResult {
         val daily = getDailyDataSync(dateString)
             ?: return ReelTransitionWriteResult(ReelTransitionWriteStatus.DAILY_ROW_MISSING, null)
-        if (daily.accountScope != accountScope) {
-            return ReelTransitionWriteResult(ReelTransitionWriteStatus.DAILY_ROW_MISSING, null)
-        }
         val prior = getAcceptedTransitionState(accountScope, dateString)
-        if (prior?.matches(fingerprint) == true) {
+        val countBefore = daily.totalReelsCount
+        if (prior?.matches(fingerprint, acceptedAtMs) == true) {
+            android.util.Log.w(
+                "REEL_COUNT_DIAG",
+                "[t=$acceptedAtMs] [Room.acceptReelTransition] ALREADY_ACCEPTED for fp=$fingerprint, count=$countBefore"
+            )
             return ReelTransitionWriteResult(ReelTransitionWriteStatus.ALREADY_ACCEPTED, daily)
         }
 
@@ -59,8 +61,13 @@ interface DailyReelDataDao {
         )
         val committed = getDailyDataSync(dateString)
             ?: return ReelTransitionWriteResult(ReelTransitionWriteStatus.DAILY_ROW_MISSING, null)
+        android.util.Log.w(
+            "REEL_COUNT_DIAG",
+            "[t=$acceptedAtMs] [Room.acceptReelTransition] COUNTED: count $countBefore -> ${committed.totalReelsCount} for fp=$fingerprint"
+        )
         return ReelTransitionWriteResult(ReelTransitionWriteStatus.COUNTED, committed)
     }
+
 
     @Query("SELECT * FROM daily_reel_data WHERE dateString = :dateString AND account_scope = COALESCE((SELECT account_scope FROM active_account_scope WHERE singleton_id = 1), 'local') LIMIT 1")
     suspend fun getDailyDataSync(dateString: String): DailyReelData?

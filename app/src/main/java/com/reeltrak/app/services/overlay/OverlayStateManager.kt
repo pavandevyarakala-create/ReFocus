@@ -20,6 +20,7 @@ enum class OverlayLifecycleState {
  * Pure data class representing the complete UI state of the floating overlay.
  * Everything is immutable and updated via copy().
  */
+@androidx.compose.runtime.Immutable
 data class OverlayState(
     val lifecycleState: OverlayLifecycleState = OverlayLifecycleState.NOT_CREATED,
     val isVisible: Boolean = false, // Keep for Compose backward compatibility, but driven by lifecycleState
@@ -39,8 +40,11 @@ data class OverlayState(
     val sessionStartTime: Long = 0L,
     val sessionState: SessionState = SessionState.IDLE,
     val dailyGoal: Int = 0,
-    val isUpdateRequired: Boolean = false,
-    val counterThemeMode: com.reeltrak.app.domain.models.ThemeMode = com.reeltrak.app.domain.models.ThemeMode.LIGHT
+    /** Any Play update pending (mandatory or not): the counter shows "UPDATE"; counting continues. */
+    val isUpdateAvailable: Boolean = false,
+    val counterThemeMode: com.reeltrak.app.domain.models.ThemeMode = com.reeltrak.app.domain.models.ThemeMode.LIGHT,
+    val counterAppearance: com.reeltrak.app.domain.models.CounterAppearance = com.reeltrak.app.domain.models.CounterAppearance.LIGHT,
+    val waterBubbleEnabled: Boolean = false
 )
 
 /**
@@ -109,10 +113,12 @@ class OverlayStateManager {
      */
     fun evaluateVisibility(isOnReels: Boolean, isSystemOverlay: Boolean, isScreenReady: Boolean = true) {
         synchronized(lock) {
+            var decision = false
             updateState { currentState ->
                 // FAIL-SAFE: If the screen is not ready (locked/off), we MUST hide, 
                 // regardless of what the detector thinks.
                 if (!isScreenReady) {
+                    decision = false
                     return@updateState currentState.copy(
                         lifecycleState = OverlayLifecycleState.HIDDEN,
                         isVisible = false
@@ -122,6 +128,7 @@ class OverlayStateManager {
                 // Normal Counter Logic
                 val shouldShowCounter = isOnReels && !isSystemOverlay && 
                                        (currentState.sessionState == SessionState.ACTIVE || currentState.sessionState == SessionState.ENTERING_REELS || currentState.sessionState == SessionState.PAUSED)
+                decision = shouldShowCounter
                 
                 val newLifecycleState = if (shouldShowCounter) {
                     OverlayLifecycleState.VISIBLE
@@ -132,6 +139,14 @@ class OverlayStateManager {
                 currentState.copy(
                     lifecycleState = newLifecycleState,
                     isVisible = shouldShowCounter
+                )
+            }
+            if (BuildConfig.DEBUG) {
+                Log.d(
+                    "COUNTER_VISIBILITY",
+                    "t=${android.os.SystemClock.elapsedRealtime()} stage=visibility_decision " +
+                        "isOnReels=$isOnReels isSystemOverlay=$isSystemOverlay isScreenReady=$isScreenReady " +
+                        "session=${_state.value.sessionState} show=$decision lifecycle=${_state.value.lifecycleState}"
                 )
             }
         }

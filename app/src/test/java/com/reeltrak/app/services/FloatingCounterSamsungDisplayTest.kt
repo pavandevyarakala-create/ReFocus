@@ -80,7 +80,7 @@ class FloatingCounterSamsungDisplayTest {
         // Test the exact synchronization algorithm implemented in FloatingCounterManager
         var lastRenderedCount: Int? = null
         var lastRenderedThemeMode: ThemeMode? = null
-        var lastRenderedUpdateRequired: Boolean? = null
+        var lastRenderedUpdateAvailable: Boolean? = null
         var lastRenderedVisibility: Boolean? = null
 
         fun simulateStateEmission(state: OverlayState) {
@@ -93,7 +93,7 @@ class FloatingCounterSamsungDisplayTest {
             if (isVisible) {
                 val countChanged = lastRenderedCount != null && lastRenderedCount != state.count
                 val themeChanged = lastRenderedThemeMode != null && lastRenderedThemeMode != state.counterThemeMode
-                val updateChanged = lastRenderedUpdateRequired != null && lastRenderedUpdateRequired != state.isUpdateRequired
+                val updateChanged = lastRenderedUpdateAvailable != null && lastRenderedUpdateAvailable != state.isUpdateAvailable
 
                 if (countChanged || themeChanged || updateChanged) {
                     val digitCountChanged = lastRenderedCount != null &&
@@ -107,7 +107,7 @@ class FloatingCounterSamsungDisplayTest {
             }
             lastRenderedCount = state.count
             lastRenderedThemeMode = state.counterThemeMode
-            lastRenderedUpdateRequired = state.isUpdateRequired
+            lastRenderedUpdateAvailable = state.isUpdateAvailable
         }
 
         // 1. Initial attach with visible count 0 -> no invalidation on cold attach

@@ -102,7 +102,7 @@ class AuthAndSubscriptionPerformanceTest {
         )
         assertTrue(
             "LoginViewModel init collector must return early when session is already active",
-            content.contains("User session already active for email=\${userData.email}; skipping redundant init check")
+            content.contains("User session already active; skipping redundant init check")
         )
     }
 

@@ -21,6 +21,10 @@ import com.reeltrak.app.R
  * - Buttons & actions: Sora Medium / SemiBold
  * - Small labels, tags & micro captions: Sora Medium
  */
+val MichromaFontFamily = FontFamily(
+    Font(R.font.michroma_regular, FontWeight.Normal)
+)
+
 val SoraFontFamily = FontFamily(
     Font(R.font.sora_regular, FontWeight.Normal),
     Font(R.font.sora_medium, FontWeight.Medium),

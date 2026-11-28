@@ -1,5 +1,7 @@
 package com.reeltrak.app.domain.models
 
+import androidx.compose.runtime.Immutable
+
 /**
  * Centralized whole-app access state.
  * There is NO separate "premium tier" - the entire app access is governed by this state.
@@ -27,16 +29,22 @@ enum class SubscriptionStatus {
 }
 
 enum class SubscriptionPlan(val planId: String, val displayName: String) {
-    FREE("free", "Free Trial"),
-    MONTHLY("plan_monthly", "₹79/Month");
+    FREE("free", "Free"),
+    MONTHLY("plan_monthly", "₹39/Month"),
+    YEARLY("plan_yearly", "₹349/Year");
 
     companion object {
         fun fromId(id: String?): SubscriptionPlan {
-            return entries.find { it.planId.equals(id, ignoreCase = true) } ?: FREE
+            if (id == null) return FREE
+            return entries.find { it.planId.equals(id, ignoreCase = true) }
+                ?: if (id.contains("year", ignoreCase = true)) YEARLY
+                else if (id.contains("month", ignoreCase = true) || id.startsWith("plan_")) MONTHLY
+                else FREE
         }
     }
 }
 
+@Immutable
 data class SubscriptionInfo(
     val status: SubscriptionStatus = SubscriptionStatus.NONE,
     val plan: SubscriptionPlan = SubscriptionPlan.FREE,
@@ -49,8 +57,35 @@ data class SubscriptionInfo(
     val cancelAtPeriodEnd: Boolean = false,
     val nextBillingDate: Long? = null,
     val accessState: AccessState = AccessState.LOCKED,
-    val lastServerVerificationMs: Long = 0L
+    val lastServerVerificationMs: Long = 0L,
+    val appliedCouponCode: String? = null,
+    val renewalCount: Int = 0,
+    val isIntroductoryAccess: Boolean = false,
+    val trialConsumed: Boolean = false
 ) {
+    val isCouponApplied: Boolean
+        get() = !appliedCouponCode.isNullOrBlank()
+
+    /**
+     * Permanent one-time trial eligibility:
+     * True strictly for first-time accounts that have never consumed a trial, have no trial timestamps,
+     * and have never had an active, expired, or cancelled paid subscription.
+     */
+    val isTrialEligible: Boolean
+        get() = !trialConsumed &&
+                status == SubscriptionStatus.NONE &&
+                currentPeriodEnd == null &&
+                trialEnd == null &&
+                !isIntroductoryAccess
+
+    val effectiveRenewalAmountPaise: Long
+        get() = when {
+            plan == SubscriptionPlan.YEARLY && isCouponApplied -> 24900L
+            plan == SubscriptionPlan.YEARLY -> 34900L
+            isCouponApplied && renewalCount < 3 -> 1900L
+            isCouponApplied -> 2900L
+            else -> 3900L
+        }
     /**
      * Backward-compatible convenience getter: returns true if the app is fully accessible (TRIAL or ACTIVE).
      * Note: FINAL_SYNC_GRACE is strictly LOCKED for premium reel tracking.

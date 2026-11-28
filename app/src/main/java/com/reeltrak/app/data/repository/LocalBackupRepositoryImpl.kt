@@ -78,7 +78,7 @@ class LocalBackupRepositoryImpl @Inject constructor(
                 .build()
             httpClient.newCall(request).execute().close()
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to call /api/backup/abort: ${e.message}")
+            Log.w(TAG, "Failed to call /api/backup/abort: ${e.javaClass.simpleName}")
         }
     }
 
@@ -235,7 +235,7 @@ class LocalBackupRepositoryImpl @Inject constructor(
         val token = try {
             user.getIdToken(false).await().token
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to retrieve Firebase ID token: ${e.message}")
+            Log.e(TAG, "Failed to retrieve Firebase ID token: ${e.javaClass.simpleName}")
             return@withContext BackupResult.Error("Authentication error: Could not fetch auth token", e)
         }
 
@@ -299,7 +299,7 @@ class LocalBackupRepositoryImpl @Inject constructor(
                             dailyReelDataDao.markAsSynced(rec.dateString, rec.updatedAt)
                         }
 
-                        Log.i(TAG, "Fast-path backup succeeded: $backupId at $serverTimeMs")
+                        Log.i(TAG, "Fast-path backup succeeded at $serverTimeMs")
                         BackupResult.Success(
                             backupId = backupId,
                             lastBackupTimeMs = serverTimeMs,
@@ -333,12 +333,12 @@ class LocalBackupRepositoryImpl @Inject constructor(
                         BackupResult.Error("Too many requests. Please try again later.")
                     }
                     else -> {
-                        Log.e(TAG, "Fast-path backup failed with HTTP $code: $body")
+                        Log.e(TAG, "Fast-path backup failed with HTTP $code")
                         BackupResult.Error("Backup operation failed (HTTP $code)")
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Network exception during fast-path backup: ${e.message}")
+                Log.e(TAG, "Network exception during fast-path backup: ${e.javaClass.simpleName}")
                 BackupResult.Error("Network failure connecting to backup server", e, isNetworkError = true)
             }
         } else {
@@ -449,14 +449,14 @@ class LocalBackupRepositoryImpl @Inject constructor(
                     dailyReelDataDao.markAsSynced(rec.dateString, rec.updatedAt)
                 }
 
-                Log.i(TAG, "Chunked backup completed successfully: $backupId at $serverTimeMs")
+                Log.i(TAG, "Chunked backup completed successfully at $serverTimeMs")
                 BackupResult.Success(
                     backupId = backupId,
                     lastBackupTimeMs = serverTimeMs,
                     nextEligibleTimeMs = nextEligible
                 )
             } catch (e: Exception) {
-                Log.e(TAG, "Network exception during chunked backup: ${e.message}")
+                Log.e(TAG, "Network exception during chunked backup: ${e.javaClass.simpleName}")
                 BackupResult.Error("Network failure connecting to backup server", e, isNetworkError = true)
             }
         }

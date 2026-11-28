@@ -15,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -26,6 +27,7 @@ import javax.crypto.spec.SecretKeySpec
  * - Immediate activation vs. mandate pending state handling
  */
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class RazorpayPaymentFlowIntegrationTest {
 
     private fun computeHmacSha256(data: String, key: String): String {
@@ -44,7 +46,7 @@ class RazorpayPaymentFlowIntegrationTest {
     fun testCheckoutOptions_IncludesRequiredKeyAmountCurrencyAndSanitizedPrefill() {
         val keyId = "rzp_test_mockKey123"
         val subscriptionId = "sub_mockSubscription456"
-        val amount = 7900
+        val amount = 200
         val currency = "INR"
         val userEmail = "testuser@example.com"
         val userName = "Test User"
@@ -68,7 +70,7 @@ class RazorpayPaymentFlowIntegrationTest {
 
         assertEquals("rzp_test_mockKey123", checkoutOptions.getString("key"))
         assertEquals("sub_mockSubscription456", checkoutOptions.getString("subscription_id"))
-        assertEquals(7900, checkoutOptions.getInt("amount"))
+        assertEquals(200, checkoutOptions.getInt("amount"))
         assertEquals("INR", checkoutOptions.getString("currency"))
         assertEquals("1", checkoutOptions.getString("recurring"))
 
@@ -82,7 +84,7 @@ class RazorpayPaymentFlowIntegrationTest {
         val checkoutOptions = JSONObject().apply {
             put("key", "rzp_test_key")
             put("subscription_id", "sub_123")
-            put("amount", 7900)
+            put("amount", 200)
             put("currency", "INR")
             val prefill = JSONObject()
             val blankEmail: String? = "   "
@@ -192,7 +194,7 @@ class RazorpayPaymentFlowIntegrationTest {
 
         val dto = CloudSubscriptionDto(
             subscriptionStatus = "ACTIVE",
-            planId = "plan_TdtgehXIhzQ8U9",
+            planId = "plan_S3735QZc4pXQ2G",
             subscriptionId = "sub_active_test",
             latestPaymentId = "pay_active_test",
             currentPeriodEnd = com.google.firebase.Timestamp(java.util.Date(futureEnd)),
@@ -212,7 +214,7 @@ class RazorpayPaymentFlowIntegrationTest {
 
         val dto = CloudSubscriptionDto(
             subscriptionStatus = "FREE",
-            planId = "plan_TdtgehXIhzQ8U9",
+            planId = "plan_S3735QZc4pXQ2G",
             subscriptionId = "sub_mandate_pending",
             latestPaymentId = "pay_mandate_pending",
             currentPeriodEnd = null,
@@ -222,5 +224,121 @@ class RazorpayPaymentFlowIntegrationTest {
         val domain = dto.toDomain(trustedNow = now)
         assertEquals(AccessState.LOCKED, domain.accessState)
         assertFalse("Mandate pending without captured payment must remain locked", domain.isUnlocked)
+    }
+
+    // =========================================================================
+    // 5. INTRODUCTORY ₹2 AND AUTOPAY PRICING TIERS VERIFICATION
+    // =========================================================================
+
+    @Test
+    fun testIntroductoryPayment_UnlocksIntroductoryAccessFor7Days() {
+        val now = System.currentTimeMillis()
+        val sevenDaysLater = now + (7L * 24 * 3600 * 1000L)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            subscriptionId = "sub_intro_7days",
+            latestPaymentId = "pay_intro_2rs",
+            currentPeriodStart = com.google.firebase.Timestamp(java.util.Date(now)),
+            currentPeriodEnd = com.google.firebase.Timestamp(java.util.Date(sevenDaysLater)),
+            isIntroductoryAccess = true,
+            premium = true
+        )
+
+        val domain = dto.toDomain(trustedNow = now)
+        assertEquals(AccessState.ACTIVE, domain.accessState)
+        assertTrue(domain.isUnlocked)
+        assertTrue(domain.isIntroductoryAccess)
+        assertEquals(0, domain.renewalCount)
+        assertEquals(3900L, domain.effectiveRenewalAmountPaise)
+    }
+
+    @Test
+    fun testYearlySubscriptionPricing_StandardVsPromotional() {
+        val now = System.currentTimeMillis()
+        val oneYearLater = now + (365L * 24 * 3600 * 1000L)
+
+        // Standard Yearly: ₹349 (34900 paise)
+        val standardDto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_yearly",
+            subscriptionId = "sub_yearly_std",
+            latestPaymentId = "pay_yearly_std",
+            currentPeriodEnd = com.google.firebase.Timestamp(java.util.Date(oneYearLater)),
+            premium = true
+        )
+        val stdDomain = standardDto.toDomain(trustedNow = now)
+        assertEquals(SubscriptionPlan.YEARLY, stdDomain.plan)
+        assertEquals(34900L, stdDomain.effectiveRenewalAmountPaise)
+
+        // Promotional Yearly: ₹249 (24900 paise)
+        val promoDto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_yearly",
+            subscriptionId = "sub_yearly_promo",
+            latestPaymentId = "pay_yearly_promo",
+            currentPeriodEnd = com.google.firebase.Timestamp(java.util.Date(oneYearLater)),
+            couponCode = "SAVE100",
+            premium = true
+        )
+        val promoDomain = promoDto.toDomain(trustedNow = now)
+        assertEquals(SubscriptionPlan.YEARLY, promoDomain.plan)
+        assertTrue(promoDomain.isCouponApplied)
+        assertEquals(24900L, promoDomain.effectiveRenewalAmountPaise)
+    }
+
+    @Test
+    fun testMonthlySubscriptionPricing_PromotionalCycles() {
+        val now = System.currentTimeMillis()
+        val oneMonthLater = now + (30L * 24 * 3600 * 1000L)
+
+        // First 3 cycles: ₹19 (1900 paise)
+        val cycle1Dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            subscriptionId = "sub_monthly_promo",
+            latestPaymentId = "pay_promo_cycle1",
+            currentPeriodEnd = com.google.firebase.Timestamp(java.util.Date(oneMonthLater)),
+            couponCode = "SPECIAL",
+            renewalCount = 1,
+            premium = true
+        )
+        assertEquals(1900L, cycle1Dto.toDomain(trustedNow = now).effectiveRenewalAmountPaise)
+
+        // Cycle 4 onwards: ₹29 (2900 paise)
+        val cycle4Dto = CloudSubscriptionDto(
+            subscriptionStatus = "ACTIVE",
+            planId = "plan_monthly",
+            subscriptionId = "sub_monthly_promo",
+            latestPaymentId = "pay_promo_cycle4",
+            currentPeriodEnd = com.google.firebase.Timestamp(java.util.Date(oneMonthLater)),
+            couponCode = "SPECIAL",
+            renewalCount = 3,
+            premium = true
+        )
+        assertEquals(2900L, cycle4Dto.toDomain(trustedNow = now).effectiveRenewalAmountPaise)
+    }
+
+    @Test
+    fun testCancelledSubscription_RetainsAccessUntilPeriodEnd() {
+        val now = System.currentTimeMillis()
+        val futureEnd = now + (15L * 24 * 3600 * 1000L)
+
+        val dto = CloudSubscriptionDto(
+            subscriptionStatus = "CANCELLED",
+            planId = "plan_monthly",
+            subscriptionId = "sub_cancelled_active",
+            latestPaymentId = "pay_cancelled_active",
+            currentPeriodEnd = com.google.firebase.Timestamp(java.util.Date(futureEnd)),
+            cancelAtPeriodEnd = true,
+            premium = true
+        )
+
+        val domain = dto.toDomain(trustedNow = now)
+        assertEquals(AccessState.ACTIVE, domain.accessState)
+        assertTrue("Cancelled subscription must retain access until period end", domain.isUnlocked)
+        assertEquals(SubscriptionStatus.CANCELLED, domain.status)
+        assertTrue(domain.cancelAtPeriodEnd)
     }
 }

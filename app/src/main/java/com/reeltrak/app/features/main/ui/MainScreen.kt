@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
 fun MainScreen(
     onNavigateToLogin: () -> Unit = {},
     onNavigateToLoginForUpgrade: () -> Unit = onNavigateToLogin,
+    onNavigateToSubscription: () -> Unit = {},
     onNavigateToPrivacy: () -> Unit = {},
     onNavigateToTerms: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
@@ -104,6 +105,7 @@ fun MainScreen(
             bottomNavController = bottomNavController,
             onNavigateToLogin = onNavigateToLogin,
             onNavigateToLoginForUpgrade = onNavigateToLoginForUpgrade,
+            onNavigateToSubscription = onNavigateToSubscription,
             onNavigateToPrivacy = onNavigateToPrivacy,
             onNavigateToTerms = onNavigateToTerms,
             viewModel = viewModel,
@@ -119,11 +121,13 @@ fun MainContent(
     bottomNavController: androidx.navigation.NavHostController,
     onNavigateToLogin: () -> Unit,
     onNavigateToLoginForUpgrade: () -> Unit = onNavigateToLogin,
+    onNavigateToSubscription: () -> Unit = {},
     onNavigateToPrivacy: () -> Unit = {},
     onNavigateToTerms: () -> Unit = {},
     viewModel: LoginViewModel,
     settingsViewModel: SettingsViewModel = hiltViewModel()
 ) {
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val showLogoutDialog by viewModel.showLogoutDialog.collectAsStateWithLifecycle()
     val showOfflineWarning by viewModel.showOfflineWarning.collectAsStateWithLifecycle()
@@ -163,29 +167,39 @@ fun MainContent(
         }
     }
 
-    // Check account-aware onboarding state upon login
+    // Check onboarding tour status upon start / user change (both guest and Google accounts)
     LaunchedEffect(currentUserId) {
-        if (!currentUserId.isNullOrBlank()) {
-            settingsViewModel.checkTourStatus(currentUserId)
-        }
+        settingsViewModel.checkTourStatus(currentUserId)
     }
 
     // Tour Coordinator
     val tourCoordinator = remember { com.reeltrak.app.core.tour.TourCoordinator() }
     var showWelcomeDialog by remember { mutableStateOf(false) }
 
-    // Trigger tour on first run only for genuinely new accounts
-    LaunchedEffect(isTourCompleted, isAppUnlocked, currentUserId) {
-        if (!isTourCompleted && isAppUnlocked && !currentUserId.isNullOrBlank()) {
-            showWelcomeDialog = true
+    val primaryTabs = remember {
+        listOf(
+            Routes.DASHBOARD,
+            Routes.ANALYTICS,
+            Routes.CALENDAR,
+            Routes.SETTINGS
+        )
+    }
+    val pagerState = androidx.compose.foundation.pager.rememberPagerState(
+        initialPage = if ((LocalContext.current as? android.app.Activity)?.intent?.getBooleanExtra("open_counter_appearance", false) == true) 3 else 0,
+        pageCount = { primaryTabs.size }
+    )
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        com.reeltrak.app.core.navigation.CounterNavigationChannel.openCounterAppearanceEvents.collect {
+            pagerState.scrollToPage(3)
         }
     }
 
-    // If app becomes locked while tour is active, safely end tour
-    LaunchedEffect(isAppUnlocked) {
-        if (!isAppUnlocked) {
-            tourCoordinator.endTour()
-            showWelcomeDialog = false
+    // Trigger tour on fresh installation for EVERY user (both guest and Google accounts)
+    LaunchedEffect(isTourCompleted) {
+        if (!isTourCompleted) {
+            showWelcomeDialog = true
         }
     }
 
@@ -249,13 +263,12 @@ fun MainContent(
         )
     }
 
-    if (showWelcomeDialog && isAppUnlocked) {
+    if (showWelcomeDialog) {
         TourWelcomeDialog(
             onStartTour = {
                 showWelcomeDialog = false
-                bottomNavController.navigate(Routes.DASHBOARD) {
-                    popUpTo(bottomNavController.graph.findStartDestination().id) { saveState = true }
-                    launchSingleTop = true
+                coroutineScope.launch {
+                    pagerState.scrollToPage(0)
                 }
                 tourCoordinator.startTour()
             },
@@ -274,6 +287,10 @@ fun MainContent(
     val remainingDurationMs by settingsViewModel.remainingDurationMs.collectAsStateWithLifecycle()
 
     val isCancellingSubscription by settingsViewModel.isCancellingSubscription.collectAsStateWithLifecycle()
+    val couponCode by settingsViewModel.couponCode.collectAsStateWithLifecycle()
+    val couponValidationResult by settingsViewModel.couponValidationResult.collectAsStateWithLifecycle()
+    val isValidatingCoupon by settingsViewModel.isValidatingCoupon.collectAsStateWithLifecycle()
+    val appThemeMode by settingsViewModel.appThemeMode.collectAsStateWithLifecycle()
 
     if (showSubscriptionPaywall) {
         com.reeltrak.app.features.settings.ui.components.SubscriptionBottomSheet(
@@ -282,10 +299,43 @@ fun MainContent(
             isRefreshing = isRefreshingSubscription,
             isCancelling = isCancellingSubscription,
             remainingDurationMs = remainingDurationMs,
+            couponCode = couponCode,
+            couponValidationResult = couponValidationResult,
+            isValidatingCoupon = isValidatingCoupon,
+            onCouponCodeChange = { settingsViewModel.onCouponCodeChanged(it) },
+            onApplyCoupon = { settingsViewModel.applyCoupon(it) },
+            onRemoveCoupon = { settingsViewModel.removeCoupon() },
             onSubscribeClick = { settingsViewModel.subscribe(it) },
             onRefreshClick = { settingsViewModel.refreshSubscription() },
-            onCancelSubscriptionClick = { settingsViewModel.cancelSubscription() },
+            onCancelSubscriptionClick = {
+                settingsViewModel.cancelSubscription(
+                    onSuccess = {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Subscription cancellation scheduled. Access remains active until billing cycle end.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    },
+                    onFailure = { errorMsg ->
+                        android.widget.Toast.makeText(
+                            context,
+                            errorMsg,
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                )
+            },
+            onRestorePurchasesClick = {
+                settingsViewModel.restorePurchases { success, msg ->
+                    android.widget.Toast.makeText(
+                        context,
+                        msg ?: if (success) "Subscription status updated." else "No active subscription found.",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
             onResetCheckout = { settingsViewModel.resetCheckoutState() },
+            themeMode = appThemeMode,
             onDismiss = { settingsViewModel.closeSubscriptionPaywall() }
         )
     }
@@ -317,57 +367,49 @@ fun MainContent(
     CompositionLocalProvider(LocalTourCoordinator provides tourCoordinator) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (accessState == AccessState.INITIALIZING) {
-                // Subscription is actively being verified with the authoritative server/cache.
-                // Display neutral loading UI to prevent flashing the paywall or premature unlock.
+                // Defer spinner visibility briefly so cached or fast verifications never flash a loading screen.
+                var showCheckingLoader by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    kotlinx.coroutines.delay(250L)
+                    showCheckingLoader = true
+                }
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(32.dp)
+                    if (showCheckingLoader) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(48.dp),
-                                strokeWidth = 4.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(modifier = Modifier.height(24.dp))
-                            Text(
-                                text = "Checking subscription...",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "Verifying your account with the server",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier.padding(32.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(48.dp),
+                                    strokeWidth = 4.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(24.dp))
+                                Text(
+                                    text = "Checking subscription...",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Verifying your account with the server",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
             } else {
-                val primaryTabs = remember {
-                    listOf(
-                        Routes.DASHBOARD,
-                        Routes.ANALYTICS,
-                        Routes.CALENDAR,
-                        Routes.SETTINGS
-                    )
-                }
-                val pagerState = androidx.compose.foundation.pager.rememberPagerState(
-                    initialPage = 0,
-                    pageCount = { primaryTabs.size }
-                )
-                val coroutineScope = rememberCoroutineScope()
-
                 BackHandler(enabled = pagerState.currentPage != 0) {
                     coroutineScope.launch {
                         pagerState.scrollToPage(0)
@@ -426,92 +468,91 @@ fun MainContent(
                         }
                     }
                 ) { innerPadding ->
-                    NavHost(
-                        navController = bottomNavController,
-                        startDestination = "main_tabs",
-                        modifier = Modifier.padding(innerPadding)
+                    // Horizontal Swipe Pager for 4 Primary Tabs (Dashboard -> Analytics -> Calendar -> Settings)
+                    Box(
+                        modifier = Modifier
+                            .padding(innerPadding)
+                            .fillMaxSize()
                     ) {
-                        composable("main_tabs") {
-                            // Horizontal Swipe Pager for 4 Primary Tabs (Dashboard -> Analytics -> Calendar -> Settings)
-                            HorizontalPager(
-                                state = pagerState,
-                                modifier = Modifier.fillMaxSize(),
-                                beyondBoundsPageCount = 0,
-                                userScrollEnabled = !tourCoordinator.isTourActive.collectAsStateWithLifecycle().value
-                            ) { page ->
-                                when (page) {
-                                    0 -> {
-                                        val currentAuthUser = (uiState as? LoginState.Success)?.userData
-                                        DashboardScreen(
-                                            onStreakClick = {
-                                                coroutineScope.launch {
-                                                    pagerState.scrollToPage(2)
-                                                }
-                                            },
-                                            onOpenSubscription = {
-                                                settingsViewModel.openSubscriptionPaywall()
-                                            },
-                                            onNavigateToLoginForUpgrade = {
-                                                viewModel.setPendingSubscriptionAfterLogin(true)
-                                                onNavigateToLoginForUpgrade()
-                                            },
-                                            onProfileClick = {
-                                                coroutineScope.launch {
-                                                    pagerState.scrollToPage(3)
-                                                }
-                                            },
-                                            userProfilePictureUri = currentAuthUser?.profilePictureUri,
-                                            userDisplayName = currentAuthUser?.displayName ?: currentAuthUser?.email
-                                        )
-                                    }
-                                    1 -> if (isAppUnlocked) {
-                                        AnalyticsScreen()
-                                    } else {
-                                        LockedFeatureScreen(
-                                            feature = LockedFeature.ANALYTICS,
-                                            onUpgradeClick = {
-                                                settingsViewModel.openSubscriptionPaywall()
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier.fillMaxSize(),
+                            beyondBoundsPageCount = 1,
+                            userScrollEnabled = !tourCoordinator.isTourActive.collectAsStateWithLifecycle().value
+                        ) { page ->
+                            when (page) {
+                                0 -> {
+                                    val currentAuthUser = (uiState as? LoginState.Success)?.userData
+                                    DashboardScreen(
+                                        onStreakClick = {
+                                            coroutineScope.launch {
+                                                pagerState.scrollToPage(2)
                                             }
-                                        )
-                                    }
-                                    2 -> if (isAppUnlocked) {
-                                        CalendarScreen()
-                                    } else {
-                                        LockedFeatureScreen(
-                                            feature = LockedFeature.CALENDAR,
-                                            onUpgradeClick = {
-                                                settingsViewModel.openSubscriptionPaywall()
+                                        },
+                                        onOpenSubscription = {
+                                            onNavigateToSubscription()
+                                        },
+                                        onNavigateToLoginForUpgrade = {
+                                            viewModel.setPendingSubscriptionAfterLogin(true)
+                                            onNavigateToLoginForUpgrade()
+                                        },
+                                        onProfileClick = {
+                                            coroutineScope.launch {
+                                                pagerState.scrollToPage(3)
                                             }
+                                        },
+                                        userProfilePictureUri = currentAuthUser?.profilePictureUri,
+                                        userDisplayName = currentAuthUser?.displayName ?: currentAuthUser?.email
+                                    )
+                                }
+                                1 -> if (isAppUnlocked) {
+                                    AnalyticsScreen()
+                                } else {
+                                    LockedFeatureScreen(
+                                        feature = LockedFeature.ANALYTICS,
+                                        onUpgradeClick = {
+                                            onNavigateToSubscription()
+                                        }
+                                    )
+                                }
+                                2 -> if (isAppUnlocked) {
+                                    CalendarScreen(isActive = pagerState.currentPage == 2)
+                                } else {
+                                    LockedFeatureScreen(
+                                        feature = LockedFeature.CALENDAR,
+                                        onUpgradeClick = {
+                                            onNavigateToSubscription()
+                                        }
+                                    )
+                                }
+                                3 -> {
+                                    val userData = (uiState as? LoginState.Success)?.userData
+                                        ?: UserAuthData(
+                                            email = "",
+                                            displayName = "Free Mode",
+                                            profilePictureUri = ""
                                         )
-                                    }
-                                    3 -> {
-                                        val userData = (uiState as? LoginState.Success)?.userData
-                                            ?: UserAuthData(
-                                                email = "user@example.com",
-                                                displayName = "User",
-                                                profilePictureUri = ""
-                                            )
 
-                                        SettingsScreen(
-                                            userData = userData,
-                                            onSignOutClick = {
-                                                viewModel.initiateLogout()
-                                            },
-                                            onNavigateToLoginForUpgrade = {
-                                                viewModel.setPendingSubscriptionAfterLogin(true)
-                                                onNavigateToLoginForUpgrade()
-                                            },
-                                            onNavigateToPrivacy = onNavigateToPrivacy,
-                                            onNavigateToTerms = onNavigateToTerms,
-                                            onReplayTour = {
-                                                coroutineScope.launch {
-                                                    pagerState.scrollToPage(0)
-                                                }
-                                                tourCoordinator.startTour()
-                                            },
-                                            viewModel = settingsViewModel
-                                        )
-                                    }
+                                    SettingsScreen(
+                                        userData = userData,
+                                        onSignOutClick = {
+                                            viewModel.initiateLogout()
+                                        },
+                                        onNavigateToLoginForUpgrade = {
+                                            viewModel.setPendingSubscriptionAfterLogin(true)
+                                            onNavigateToLoginForUpgrade()
+                                        },
+                                        onNavigateToSubscription = onNavigateToSubscription,
+                                        onNavigateToPrivacy = onNavigateToPrivacy,
+                                        onNavigateToTerms = onNavigateToTerms,
+                                        onReplayTour = {
+                                            coroutineScope.launch {
+                                                pagerState.scrollToPage(0)
+                                            }
+                                            tourCoordinator.startTour()
+                                        },
+                                        viewModel = settingsViewModel
+                                    )
                                 }
                             }
                         }

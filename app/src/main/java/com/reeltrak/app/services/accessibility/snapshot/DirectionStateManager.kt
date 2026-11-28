@@ -10,7 +10,8 @@ enum class ScrollDirection {
 data class DirectionStateSnapshot(
     val direction: ScrollDirection,
     val feedTransitionToken: Long,
-    val revision: Long
+    val revision: Long,
+    val inForwardGesture: Boolean = false
 )
 
 /**
@@ -139,7 +140,7 @@ class DirectionStateManager(
         if (inForwardGesture && now - lastScrollTimestamp > DIRECTION_VALIDITY_WINDOW_MS) {
             inForwardGesture = false
         }
-        DirectionStateSnapshot(_currentDirection, _feedTransitionToken, revision)
+        DirectionStateSnapshot(_currentDirection, _feedTransitionToken, revision, inForwardGesture)
     }
 
     private fun isSecondaryContainer(viewId: String, className: String): Boolean {
@@ -250,10 +251,10 @@ class DirectionStateManager(
         // Signal 2: DeltaY & Recoil filtering (BUG-A02)
         if (directionDecision == ScrollDirection.UNKNOWN) {
             val isSnapRecoil = (_currentDirection == ScrollDirection.FORWARD || inForwardGesture) &&
-                scrollDeltaY < 0 && scrollDeltaY > -150
+                scrollDeltaY < 0 && scrollDeltaY > -120
 
             if (isSnapRecoil) {
-                // Filter out snap recoil: maintain FORWARD if we were already in a forward gesture
+                // Filter out spring snap recoil: maintain FORWARD during active forward gesture
                 directionDecision = ScrollDirection.FORWARD
             } else if (scrollDeltaY <= -MIN_BACKWARD_DELTA_PX) {
                 // Definite, significant backward movement
@@ -263,7 +264,10 @@ class DirectionStateManager(
             } else if (scrollDeltaY >= MIN_FORWARD_DELTA_PX) {
                 // Definite, significant forward movement
                 directionDecision = ScrollDirection.FORWARD
-                cumulativeScrollDelta = scrollDeltaY
+                if (currentFromIndex == -1 && !inForwardGesture && _currentDirection != ScrollDirection.BACKWARD) {
+                    confirmedForwardTransition = true
+                }
+                cumulativeScrollDelta = if (inForwardGesture) cumulativeScrollDelta + scrollDeltaY else scrollDeltaY
                 inForwardGesture = true
             } else if (scrollDeltaY > 0) {
                 // Forward movement below threshold

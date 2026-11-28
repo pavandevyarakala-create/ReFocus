@@ -22,6 +22,7 @@ import com.reeltrak.app.features.legal.ui.PrivacyPolicyScreen
 import com.reeltrak.app.features.legal.ui.TermsAndConditionsScreen
 import com.reeltrak.app.features.main.ui.MainScreen
 import com.reeltrak.app.features.onboarding.ui.OnboardingScreen
+import com.reeltrak.app.features.onboarding.ui.PermissionSetupScreen
 import kotlinx.coroutines.launch
 
 @Composable
@@ -30,14 +31,30 @@ fun RootNavigation(
     viewModel: LoginViewModel = hiltViewModel()
 ) {
     val authState by viewModel.startupAuthState.collectAsStateWithLifecycle()
+    val isOnboardingNeeded by viewModel.isOnboardingNeededFlow.collectAsStateWithLifecycle()
     val resolvedStartDestination = remember { mutableStateOf<String?>(null) }
     val coroutineScope = rememberCoroutineScope()
 
-    LaunchedEffect(authState) {
-        if (resolvedStartDestination.value == null && authState != StartupAuthState.CHECKING) {
-            resolvedStartDestination.value = if (authState == StartupAuthState.AUTHENTICATED || authState == StartupAuthState.FREE_MODE) {
-                if (viewModel.isOnboardingNeeded()) Routes.ONBOARDING else "main"
-            } else "login"
+    // 1. Local-first immediate resolution:
+    // If onboarding is needed, route to ONBOARDING immediately without waiting for auth state or network.
+    LaunchedEffect(isOnboardingNeeded) {
+        if (resolvedStartDestination.value == null && isOnboardingNeeded == true) {
+            resolvedStartDestination.value = Routes.ONBOARDING
+        }
+    }
+
+    // 2. Returning users: wait for auth verification to resolve between main (Dashboard) and login.
+    LaunchedEffect(authState, isOnboardingNeeded) {
+        if (resolvedStartDestination.value == null) {
+            if (isOnboardingNeeded == true) {
+                resolvedStartDestination.value = Routes.ONBOARDING
+            } else if (isOnboardingNeeded == false && authState != StartupAuthState.CHECKING) {
+                resolvedStartDestination.value = if (authState == StartupAuthState.AUTHENTICATED || authState == StartupAuthState.FREE_MODE) {
+                    "main"
+                } else {
+                    "login"
+                }
+            }
         }
     }
 
@@ -55,7 +72,14 @@ fun RootNavigation(
             LoginScreen(
                 onNavigateToMain = {
                     coroutineScope.launch {
-                        val dest = if (viewModel.isOnboardingNeeded()) Routes.ONBOARDING else "main"
+                        val pendingSub = viewModel.consumePendingSubscriptionAfterLogin()
+                        val dest = if (viewModel.isOnboardingNeeded()) {
+                            Routes.ONBOARDING
+                        } else if (pendingSub) {
+                            Routes.SUBSCRIPTION
+                        } else {
+                            "main"
+                        }
                         navController.navigate(dest) {
                             popUpTo("login") { inclusive = true }
                             launchSingleTop = true
@@ -73,10 +97,41 @@ fun RootNavigation(
         }
 
         composable(Routes.ONBOARDING) {
+            val isUserAuthenticated = authState == StartupAuthState.AUTHENTICATED
             OnboardingScreen(
-                onSetupComplete = {
+                isAuthenticated = isUserAuthenticated,
+                onSetupComplete = { explorePremium ->
+                    if (explorePremium) {
+                        viewModel.setPendingSubscriptionAfterLogin(true)
+                        val target = if (isUserAuthenticated) {
+                            Routes.SUBSCRIPTION
+                        } else {
+                            "login"
+                        }
+                        navController.navigate(target) {
+                            popUpTo(Routes.ONBOARDING) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    } else {
+                        val target = if (authState == StartupAuthState.AUTHENTICATED || authState == StartupAuthState.FREE_MODE) {
+                            Routes.PERMISSION_SETUP
+                        } else {
+                            "login"
+                        }
+                        navController.navigate(target) {
+                            popUpTo(Routes.ONBOARDING) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    }
+                }
+            )
+        }
+
+        composable(Routes.PERMISSION_SETUP) {
+            PermissionSetupScreen(
+                onComplete = {
                     navController.navigate("main") {
-                        popUpTo(Routes.ONBOARDING) { inclusive = true }
+                        popUpTo(Routes.PERMISSION_SETUP) { inclusive = true }
                         launchSingleTop = true
                     }
                 }
@@ -86,12 +141,17 @@ fun RootNavigation(
         composable("main") {
             MainScreen(
                 onNavigateToLogin = {
+                    viewModel.resetState()
                     navController.navigate("login") {
                         popUpTo("main") { inclusive = true }
                     }
                 },
                 onNavigateToLoginForUpgrade = {
+                    viewModel.resetState()
                     navController.navigate("login")
+                },
+                onNavigateToSubscription = {
+                    navController.navigate(Routes.SUBSCRIPTION)
                 },
                 onNavigateToPrivacy = {
                     navController.navigate(Routes.PRIVACY_POLICY)
@@ -100,6 +160,22 @@ fun RootNavigation(
                     navController.navigate(Routes.TERMS_AND_CONDITIONS)
                 },
                 viewModel = viewModel
+            )
+        }
+
+        composable(Routes.SUBSCRIPTION) {
+            com.reeltrak.app.features.subscription.ui.SubscriptionScreen(
+                onNavigateBack = {
+                    if (!navController.popBackStack()) {
+                        navController.navigate("main") {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                },
+                onNavigateToLogin = {
+                    viewModel.setPendingSubscriptionAfterLogin(true)
+                    navController.navigate("login")
+                }
             )
         }
 

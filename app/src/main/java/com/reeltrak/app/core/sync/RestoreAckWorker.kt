@@ -71,7 +71,7 @@ class RestoreAckWorker @AssistedInject constructor(
 
         val journal = localRestoreJournalDao.getByIdempotencyKey(idempotencyKey)
         if (journal == null || journal.ackStatus == "ACKNOWLEDGED") {
-            Log.d(TAG, "Restore journal for $idempotencyKey is already acknowledged or not found. Done.")
+            Log.d(TAG, "Restore journal is already acknowledged or not found. Done.")
             return Result.success()
         }
 
@@ -84,7 +84,7 @@ class RestoreAckWorker @AssistedInject constructor(
         val token = try {
             user.getIdToken(false).await().token
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to get auth token: ${e.message}")
+            Log.w(TAG, "Failed to get auth token: ${e.javaClass.simpleName}")
             null
         }
 
@@ -106,31 +106,31 @@ class RestoreAckWorker @AssistedInject constructor(
         return try {
             val response = httpClient.newCall(request).execute()
             val code = response.code
-            val body = response.body?.string() ?: ""
+            response.body?.close()
 
             when (code) {
                 200 -> {
-                    Log.i(TAG, "Restore ACK succeeded for $idempotencyKey. Marking journal ACKNOWLEDGED.")
+                    Log.i(TAG, "Restore ACK succeeded. Marking journal ACKNOWLEDGED.")
                     localRestoreJournalDao.markAcknowledged(idempotencyKey)
                     Result.success()
                 }
                 404 -> {
                     // Claim not found remotely or session already purged. Latch locally to avoid endless retries.
-                    Log.w(TAG, "Restore claim $idempotencyKey not found remotely (404). Latching as acknowledged.")
+                    Log.w(TAG, "Restore claim not found remotely (404). Latching as acknowledged.")
                     localRestoreJournalDao.markAcknowledged(idempotencyKey)
                     Result.success()
                 }
                 401, 403 -> {
-                    Log.e(TAG, "Permanent auth/entitlement rejection ($code) delivering ACK for $idempotencyKey: $body")
+                    Log.e(TAG, "Permanent auth/entitlement rejection ($code) delivering restore ACK")
                     Result.failure()
                 }
                 else -> {
-                    Log.w(TAG, "Transient error ($code) delivering ACK for $idempotencyKey: $body")
+                    Log.w(TAG, "Transient error ($code) delivering restore ACK")
                     if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.failure()
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Network exception delivering ACK for $idempotencyKey: ${e.message}")
+            Log.w(TAG, "Network exception delivering ACK: ${e.javaClass.simpleName}")
             if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.failure()
         }
     }

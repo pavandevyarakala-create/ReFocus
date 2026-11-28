@@ -1,42 +1,48 @@
 package com.reeltrak.app.features.dashboard.ui.components
 
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import kotlin.math.cos
 import kotlin.math.sin
-import com.reeltrak.app.core.ui.theme.ReFocusColors
+import com.reeltrak.app.core.ui.theme.ReFocusColorPalette
+import com.reeltrak.app.core.ui.theme.ReFocusTheme
+import com.reeltrak.app.core.ui.theme.SoraFontFamily
+import com.reeltrak.app.core.ui.theme.tactilePress
 
+/**
+ * Authentic Horological Milestone Badges for Ticks.
+ *
+ * Uses strict brand colors (Green #1DB954, tiered surfaces, white/grey typography)
+ * and genuine precision tick marks without arbitrary gold, pink, blue or purple graphics.
+ */
 @Composable
 fun AchievementBadge(
     milestone: Int,
@@ -44,36 +50,17 @@ fun AchievementBadge(
     modifier: Modifier = Modifier,
     size: Dp = 80.dp
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "badge_animation")
-    val rotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(8000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "rotation"
-    )
-
-    val scaleFactor = infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.05f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "scale"
-    )
+    val colors = ReFocusTheme.colors
+    // Restraint principle: calm horological dial without idle breathing loops
+    val rotation = 0f
 
     val appliedModifier = if (isUnlocked) {
-        Modifier.size(size).graphicsLayer {
-            scaleX = scaleFactor.value
-            scaleY = scaleFactor.value
-        }
+        Modifier.size(size)
     } else {
-        Modifier.size(size).blur(2.dp).graphicsLayer {
-            alpha = 0.4f
-        }
+        Modifier
+            .size(size)
+            .blur(1.5.dp)
+            .graphicsLayer { alpha = 0.35f }
     }
 
     Box(contentAlignment = Alignment.Center, modifier = modifier.size(size)) {
@@ -83,25 +70,28 @@ fun AchievementBadge(
                 val center = Offset(badgeRadius, badgeRadius)
 
                 when (milestone) {
-                    7 -> drawSeedlingBadge(center, badgeRadius)
-                    30 -> drawFocusedBadge(center, badgeRadius, rotation)
-                    50 -> drawDisciplinedBadge(center, badgeRadius)
-                    100 -> drawMasterBadge(center, badgeRadius, rotation)
-                    365 -> drawLegendBadge(center, badgeRadius, rotation)
+                    0 -> drawSeedlingBadge(center, badgeRadius, colors)
+                    7 -> drawFocusedBadge(center, badgeRadius, rotation, colors)
+                    30 -> drawConsistentBadge(center, badgeRadius, rotation, colors)
+                    50 -> drawDisciplinedBadge(center, badgeRadius, colors)
+                    100 -> drawMasterBadge(center, badgeRadius, rotation, colors)
+                    365 -> drawLegendBadge(center, badgeRadius, rotation, colors)
+                    else -> drawSeedlingBadge(center, badgeRadius, colors)
                 }
             }
         }
+
         if (!isUnlocked) {
             Surface(
                 shape = CircleShape,
-                color = ReFocusColors.scrim.copy(alpha = 0.7f),
-                modifier = Modifier.size(size * 0.45f)
+                color = colors.scrim.copy(alpha = 0.75f),
+                modifier = Modifier.size(size * 0.44f)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Default.Lock,
                         contentDescription = "Locked Milestone",
-                        tint = ReFocusColors.textPrimary,
+                        tint = colors.textPrimary,
                         modifier = Modifier.size(size * 0.22f)
                     )
                 }
@@ -110,286 +100,322 @@ fun AchievementBadge(
     }
 }
 
-private fun DrawScope.drawSeedlingBadge(center: Offset, radius: Float) {
-    // Gold Metallic Ring
+private fun DrawScope.drawSeedlingBadge(center: Offset, radius: Float, colors: ReFocusColorPalette) {
+    // Outer tick ring
     drawCircle(
-        brush = Brush.sweepGradient(
-            colors = listOf(Color(0xFFFFD700), Color(0xFFFFA500), Color(0xFFFFD700)),
-            center = center
-        ),
-        radius = radius,
+        color = colors.border,
+        radius = radius - 2f,
+        style = Stroke(width = 1.5f),
         center = center
     )
-    // Dark Green Inner Fill
+    // Dark surface backing
     drawCircle(
-        color = Color(0xFF1B5E20),
-        radius = radius * 0.85f,
+        color = colors.surfaceElevated,
+        radius = radius * 0.88f,
         center = center
     )
-    // Vibrant Leaf (Fresh Green)
+    // 12 precision ticks
+    for (i in 0 until 12) {
+        val angle = Math.toRadians((i * 30.0) - 90.0)
+        val outer = radius - 4f
+        val inner = if (i % 3 == 0) radius - 10f else radius - 7f
+        drawLine(
+            color = if (i % 3 == 0) colors.accent else colors.border,
+            start = Offset((center.x + inner * cos(angle)).toFloat(), (center.y + inner * sin(angle)).toFloat()),
+            end = Offset((center.x + outer * cos(angle)).toFloat(), (center.y + outer * sin(angle)).toFloat()),
+            strokeWidth = if (i % 3 == 0) 2f else 1.2f,
+            cap = StrokeCap.Round
+        )
+    }
+    // Clean sprout / leaf
     val leafPath = Path().apply {
-        moveTo(center.x, center.y + radius * 0.4f)
+        moveTo(center.x, center.y + radius * 0.35f)
         cubicTo(
-            center.x - radius * 0.5f, center.y,
-            center.x - radius * 0.3f, center.y - radius * 0.5f,
-            center.x, center.y - radius * 0.5f
+            center.x - radius * 0.38f, center.y,
+            center.x - radius * 0.22f, center.y - radius * 0.42f,
+            center.x, center.y - radius * 0.42f
         )
         cubicTo(
-            center.x + radius * 0.3f, center.y - radius * 0.5f,
-            center.x + radius * 0.5f, center.y,
-            center.x, center.y + radius * 0.4f
+            center.x + radius * 0.22f, center.y - radius * 0.42f,
+            center.x + radius * 0.38f, center.y,
+            center.x, center.y + radius * 0.35f
         )
         close()
     }
     drawPath(
         path = leafPath,
-        brush = Brush.linearGradient(
-            colors = listOf(Color(0xFF4CAF50), Color(0xFF81C784)),
-            start = Offset(center.x, center.y + radius * 0.4f),
-            end = Offset(center.x, center.y - radius * 0.5f)
-        )
+        color = colors.accent
     )
-    // Gold Leaf Border & Rib
-    drawPath(
-        path = leafPath,
-        color = Color(0xFFFFD700),
-        style = Stroke(width = radius * 0.05f)
-    )
+    // Stem hairline
     drawLine(
-        color = Color(0xFFFFD700),
-        start = Offset(center.x, center.y + radius * 0.4f),
-        end = Offset(center.x, center.y - radius * 0.3f),
-        strokeWidth = radius * 0.04f
+        color = colors.surface,
+        start = Offset(center.x, center.y + radius * 0.32f),
+        end = Offset(center.x, center.y - radius * 0.28f),
+        strokeWidth = 2f,
+        cap = StrokeCap.Round
     )
 }
 
-private fun DrawScope.drawFocusedBadge(center: Offset, radius: Float, rotation: Float) {
-    // Silver Outer Border
+private fun DrawScope.drawFocusedBadge(center: Offset, radius: Float, rotation: Float, colors: ReFocusColorPalette) {
+    // Outer chronometer bezel
     drawCircle(
-        brush = Brush.sweepGradient(
-            colors = listOf(Color(0xFFB0BEC5), Color(0xFFECEFF1), Color(0xFFB0BEC5)),
-            center = center
-        ),
-        radius = radius,
+        color = colors.accent.copy(alpha = 0.5f),
+        radius = radius - 2f,
+        style = Stroke(width = 1.5f),
         center = center
     )
-    // Deep Metallic Blue Inner
     drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(Color(0xFF1565C0), Color(0xFF0D47A1)),
-            center = center,
-            radius = radius * 0.85f
-        ),
-        radius = radius * 0.85f,
+        color = colors.surfaceElevated,
+        radius = radius * 0.88f,
         center = center
     )
-    // Rotating Target lines
+    // 7 distinct focal ticks around the rim
+    for (i in 0 until 7) {
+        val angle = Math.toRadians((i * (360.0 / 7.0)) - 90.0)
+        val outer = radius - 4f
+        val inner = radius - 11f
+        drawLine(
+            color = colors.accent,
+            start = Offset((center.x + inner * cos(angle)).toFloat(), (center.y + inner * sin(angle)).toFloat()),
+            end = Offset((center.x + outer * cos(angle)).toFloat(), (center.y + outer * sin(angle)).toFloat()),
+            strokeWidth = 2.2f,
+            cap = StrokeCap.Round
+        )
+    }
+    // Subtle rotating focus reticle
     rotate(rotation, pivot = center) {
-        // Crosshair ticks
-        val tickLength = radius * 0.2f
-        val innerMargin = radius * 0.35f
+        val tickLen = radius * 0.2f
+        val margin = radius * 0.28f
         drawLine(
-            color = Color(0xFF80D8FF),
-            start = Offset(center.x, center.y - innerMargin),
-            end = Offset(center.x, center.y - innerMargin - tickLength),
-            strokeWidth = radius * 0.06f,
+            color = colors.accent,
+            start = Offset(center.x, center.y - margin),
+            end = Offset(center.x, center.y - margin - tickLen),
+            strokeWidth = 2f,
             cap = StrokeCap.Round
         )
         drawLine(
-            color = Color(0xFF80D8FF),
-            start = Offset(center.x, center.y + innerMargin),
-            end = Offset(center.x, center.y + innerMargin + tickLength),
-            strokeWidth = radius * 0.06f,
+            color = colors.accent,
+            start = Offset(center.x, center.y + margin),
+            end = Offset(center.x, center.y + margin + tickLen),
+            strokeWidth = 2f,
             cap = StrokeCap.Round
         )
         drawLine(
-            color = Color(0xFF80D8FF),
-            start = Offset(center.x - innerMargin, center.y),
-            end = Offset(center.x - innerMargin - tickLength, center.y),
-            strokeWidth = radius * 0.06f,
+            color = colors.accent,
+            start = Offset(center.x - margin, center.y),
+            end = Offset(center.x - margin - tickLen, center.y),
+            strokeWidth = 2f,
             cap = StrokeCap.Round
         )
         drawLine(
-            color = Color(0xFF80D8FF),
-            start = Offset(center.x + innerMargin, center.y),
-            end = Offset(center.x + innerMargin + tickLength, center.y),
-            strokeWidth = radius * 0.06f,
+            color = colors.accent,
+            start = Offset(center.x + margin, center.y),
+            end = Offset(center.x + margin + tickLen, center.y),
+            strokeWidth = 2f,
             cap = StrokeCap.Round
         )
     }
-    // Blue Crystal Core
+    // Center focus pip
     drawCircle(
-        brush = Brush.linearGradient(
-            colors = listOf(Color(0xFF00E5FF), Color(0xFF00B0FF)),
-            start = Offset(center.x - radius * 0.2f, center.y - radius * 0.2f),
-            end = Offset(center.x + radius * 0.2f, center.y + radius * 0.2f)
-        ),
-        radius = radius * 0.3f,
+        color = colors.accent,
+        radius = radius * 0.16f,
         center = center
     )
 }
 
-private fun DrawScope.drawDisciplinedBadge(center: Offset, radius: Float) {
-    // Dark Royal Purple Outer
+private fun DrawScope.drawConsistentBadge(center: Offset, radius: Float, rotation: Float, colors: ReFocusColorPalette) {
+    // 30 radial ticks for 30 days
     drawCircle(
-        color = Color(0xFF311B92),
-        radius = radius,
+        color = colors.border,
+        radius = radius - 2f,
+        style = Stroke(width = 1.2f),
         center = center
     )
-    // Diamond Shield path
-    val shieldPath = Path().apply {
-        moveTo(center.x, center.y - radius * 0.75f)
-        lineTo(center.x + radius * 0.65f, center.y - radius * 0.35f)
-        lineTo(center.x + radius * 0.55f, center.y + radius * 0.35f)
-        lineTo(center.x, center.y + radius * 0.8f)
-        lineTo(center.x - radius * 0.55f, center.y + radius * 0.35f)
-        lineTo(center.x - radius * 0.65f, center.y - radius * 0.35f)
-        close()
-    }
-    // Draw Gem Shield
-    drawPath(
-        path = shieldPath,
-        brush = Brush.linearGradient(
-            colors = listOf(Color(0xFFE040FB), Color(0xFF7B1FA2)),
-            start = Offset(center.x, center.y - radius * 0.75f),
-            end = Offset(center.x, center.y + radius * 0.8f)
-        )
+    drawCircle(
+        color = colors.surfaceElevated,
+        radius = radius * 0.88f,
+        center = center
     )
-    // Gold Inner Diamond core
-    val corePath = Path().apply {
-        moveTo(center.x, center.y - radius * 0.4f)
-        lineTo(center.x + radius * 0.35f, center.y)
-        lineTo(center.x, center.y + radius * 0.4f)
-        lineTo(center.x - radius * 0.35f, center.y)
-        close()
-    }
-    drawPath(
-        path = corePath,
-        brush = Brush.linearGradient(
-            colors = listOf(Color(0xFFFFD700), Color(0xFFFF9100)),
-            start = Offset(center.x, center.y - radius * 0.4f),
-            end = Offset(center.x, center.y + radius * 0.4f)
+    for (i in 0 until 30) {
+        val angle = Math.toRadians((i * 12.0) - 90.0)
+        val isMajor = i % 5 == 0
+        val outer = radius - 4f
+        val inner = if (isMajor) radius - 11f else radius - 7f
+        drawLine(
+            color = if (isMajor) colors.accent else colors.border,
+            start = Offset((center.x + inner * cos(angle)).toFloat(), (center.y + inner * sin(angle)).toFloat()),
+            end = Offset((center.x + outer * cos(angle)).toFloat(), (center.y + outer * sin(angle)).toFloat()),
+            strokeWidth = if (isMajor) 2f else 1f,
+            cap = StrokeCap.Round
         )
+    }
+    // Dual interlocking circles (Consistency emblem)
+    val ringR = radius * 0.22f
+    drawCircle(
+        color = colors.accent,
+        radius = ringR,
+        center = Offset(center.x - ringR * 0.55f, center.y),
+        style = Stroke(width = 2.2f)
+    )
+    drawCircle(
+        color = colors.textPrimary,
+        radius = ringR,
+        center = Offset(center.x + ringR * 0.55f, center.y),
+        style = Stroke(width = 2.2f)
     )
 }
 
-private fun DrawScope.drawMasterBadge(center: Offset, radius: Float, rotation: Float) {
-    // Rich Gold Ring with sweeping gradient
+private fun DrawScope.drawDisciplinedBadge(center: Offset, radius: Float, colors: ReFocusColorPalette) {
+    // 50-tick cadence dial
     drawCircle(
-        brush = Brush.sweepGradient(
-            colors = listOf(Color(0xFFFFD700), Color(0xFFFFA500), Color(0xFFFFD700)),
-            center = center
-        ),
-        radius = radius,
+        color = colors.accent,
+        radius = radius - 2f,
+        style = Stroke(width = 1.5f),
         center = center
     )
-    // Deep Crimson Inner Center
     drawCircle(
-        color = Color(0xFF880E4F),
-        radius = radius * 0.82f,
+        color = colors.surfaceElevated,
+        radius = radius * 0.88f,
         center = center
     )
-    // Laurel Wreath branches (using stars as segments)
+    for (i in 0 until 50) {
+        val angle = Math.toRadians((i * 7.2) - 90.0)
+        val isMajor = i % 10 == 0
+        val outer = radius - 4f
+        val inner = if (isMajor) radius - 12f else radius - 7f
+        drawLine(
+            color = if (isMajor) colors.accent else colors.border,
+            start = Offset((center.x + inner * cos(angle)).toFloat(), (center.y + inner * sin(angle)).toFloat()),
+            end = Offset((center.x + outer * cos(angle)).toFloat(), (center.y + outer * sin(angle)).toFloat()),
+            strokeWidth = if (isMajor) 2.2f else 1f,
+            cap = StrokeCap.Round
+        )
+    }
+    // Disciplined diamond emblem
+    val diamondPath = Path().apply {
+        moveTo(center.x, center.y - radius * 0.32f)
+        lineTo(center.x + radius * 0.28f, center.y)
+        lineTo(center.x, center.y + radius * 0.32f)
+        lineTo(center.x - radius * 0.28f, center.y)
+        close()
+    }
+    drawPath(
+        path = diamondPath,
+        color = colors.accent.copy(alpha = 0.2f)
+    )
+    drawPath(
+        path = diamondPath,
+        color = colors.accent,
+        style = Stroke(width = 2.2f)
+    )
+    drawCircle(
+        color = colors.textPrimary,
+        radius = radius * 0.08f,
+        center = center
+    )
+}
+
+private fun DrawScope.drawMasterBadge(center: Offset, radius: Float, rotation: Float, colors: ReFocusColorPalette) {
+    // Dual concentric precision chronometer rims
+    drawCircle(
+        color = colors.accent,
+        radius = radius - 2f,
+        style = Stroke(width = 2f),
+        center = center
+    )
+    drawCircle(
+        color = colors.border,
+        radius = radius - 6f,
+        style = Stroke(width = 1f),
+        center = center
+    )
+    drawCircle(
+        color = colors.surfaceElevated,
+        radius = radius * 0.84f,
+        center = center
+    )
+    // 100 ticks (represented by 25 high-density radial indicators)
+    for (i in 0 until 25) {
+        val angle = Math.toRadians((i * (360.0 / 25.0)) - 90.0)
+        val outer = radius - 8f
+        val inner = radius - 14f
+        drawLine(
+            color = if (i % 5 == 0) colors.accent else colors.border,
+            start = Offset((center.x + inner * cos(angle)).toFloat(), (center.y + inner * sin(angle)).toFloat()),
+            end = Offset((center.x + outer * cos(angle)).toFloat(), (center.y + outer * sin(angle)).toFloat()),
+            strokeWidth = if (i % 5 == 0) 2.2f else 1.2f,
+            cap = StrokeCap.Round
+        )
+    }
+    // Master central hex-star geometry
+    val rHex = radius * 0.28f
     rotate(rotation * 0.5f, pivot = center) {
-        val leavesCount = 8
-        for (i in 0 until leavesCount) {
-            val angle = (i * 360f / leavesCount) * (Math.PI / 180).toFloat()
-            val leafCenter = Offset(
-                x = center.x + radius * 0.55f * cos(angle),
-                y = center.y + radius * 0.55f * sin(angle)
-            )
-            drawCircle(
-                brush = Brush.linearGradient(
-                    colors = listOf(Color(0xFFFFEA00), Color(0xFFFFD700)),
-                    start = Offset(leafCenter.x - radius * 0.08f, leafCenter.y - radius * 0.08f),
-                    end = Offset(leafCenter.x + radius * 0.08f, leafCenter.y + radius * 0.08f)
-                ),
-                radius = radius * 0.12f,
-                center = leafCenter
+        for (a in listOf(0f, 60f)) {
+            val triPath = Path().apply {
+                val rad0 = Math.toRadians(a.toDouble() - 90.0)
+                val rad1 = Math.toRadians(a.toDouble() + 120.0 - 90.0)
+                val rad2 = Math.toRadians(a.toDouble() + 240.0 - 90.0)
+                moveTo((center.x + rHex * cos(rad0)).toFloat(), (center.y + rHex * sin(rad0)).toFloat())
+                lineTo((center.x + rHex * cos(rad1)).toFloat(), (center.y + rHex * sin(rad1)).toFloat())
+                lineTo((center.x + rHex * cos(rad2)).toFloat(), (center.y + rHex * sin(rad2)).toFloat())
+                close()
+            }
+            drawPath(
+                path = triPath,
+                color = colors.accent,
+                style = Stroke(width = 2f)
             )
         }
     }
-    // Crown in the center
-    val crownPath = Path().apply {
-        moveTo(center.x - radius * 0.4f, center.y + radius * 0.25f)
-        lineTo(center.x - radius * 0.45f, center.y - radius * 0.1f)
-        lineTo(center.x - radius * 0.2f, center.y + radius * 0.05f)
-        lineTo(center.x, center.y - radius * 0.3f)
-        lineTo(center.x + radius * 0.2f, center.y + radius * 0.05f)
-        lineTo(center.x + radius * 0.45f, center.y - radius * 0.1f)
-        lineTo(center.x + radius * 0.4f, center.y + radius * 0.25f)
-        close()
-    }
-    drawPath(
-        path = crownPath,
-        brush = Brush.linearGradient(
-            colors = listOf(Color(0xFFFFEA00), Color(0xFFFF9100)),
-            start = Offset(center.x, center.y - radius * 0.3f),
-            end = Offset(center.x, center.y + radius * 0.25f)
-        )
+    drawCircle(
+        color = colors.textPrimary,
+        radius = radius * 0.08f,
+        center = center
     )
 }
 
-private fun DrawScope.drawLegendBadge(center: Offset, radius: Float, rotation: Float) {
-    // Cosmic Nebula outer ring
+private fun DrawScope.drawLegendBadge(center: Offset, radius: Float, rotation: Float, colors: ReFocusColorPalette) {
+    // Grand 365-day chronometer dial
     drawCircle(
-        brush = Brush.sweepGradient(
-            colors = listOf(Color(0xFF00E5FF), Color(0xFFD500F9), Color(0xFF00E5FF)),
-            center = center
-        ),
-        radius = radius,
+        color = colors.accent,
+        radius = radius - 2f,
+        style = Stroke(width = 2.5f),
         center = center
     )
-    // Dark Deep Space Core
     drawCircle(
-        color = Color(0xFF0A0E29),
+        color = colors.surfaceElevated,
         radius = radius * 0.86f,
         center = center
     )
-    // Constellation lines & stars
-    rotate(rotation, pivot = center) {
-        val constellationPath = Path().apply {
-            moveTo(center.x - radius * 0.4f, center.y - radius * 0.2f)
-            lineTo(center.x, center.y - radius * 0.5f)
-            lineTo(center.x + radius * 0.4f, center.y - radius * 0.2f)
-            lineTo(center.x + radius * 0.2f, center.y + radius * 0.4f)
-            lineTo(center.x - radius * 0.2f, center.y + radius * 0.4f)
-            close()
-        }
-        drawPath(
-            path = constellationPath,
-            color = Color(0x6600E5FF),
-            style = Stroke(width = radius * 0.03f)
+    // 36 precision ticks
+    for (i in 0 until 36) {
+        val angle = Math.toRadians((i * 10.0) - 90.0)
+        val isQuarter = i % 9 == 0
+        val outer = radius - 4f
+        val inner = if (isQuarter) radius - 15f else radius - 8f
+        drawLine(
+            color = if (isQuarter) colors.accent else colors.border,
+            start = Offset((center.x + inner * cos(angle)).toFloat(), (center.y + inner * sin(angle)).toFloat()),
+            end = Offset((center.x + outer * cos(angle)).toFloat(), (center.y + outer * sin(angle)).toFloat()),
+            strokeWidth = if (isQuarter) 2.5f else 1.2f,
+            cap = StrokeCap.Round
         )
-        // Stars on vertices
-        val stars = listOf(
-            Offset(center.x - radius * 0.4f, center.y - radius * 0.2f),
-            Offset(center.x, center.y - radius * 0.5f),
-            Offset(center.x + radius * 0.4f, center.y - radius * 0.2f),
-            Offset(center.x + radius * 0.2f, center.y + radius * 0.4f),
-            Offset(center.x - radius * 0.2f, center.y + radius * 0.4f)
-        )
-        stars.forEach { starCenter ->
-            drawCircle(
-                color = Color.White,
-                radius = radius * 0.06f,
-                center = starCenter
-            )
-        }
     }
-    // Galaxy core glowing spiral
-    drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(Color(0xFFFF4081), Color(0x00FF4081)),
-            center = center,
-            radius = radius * 0.5f
-        ),
-        radius = radius * 0.5f,
-        center = center
+    // Crown laurel arc
+    val arcR = radius * 0.32f
+    drawArc(
+        color = colors.accent,
+        startAngle = 135f,
+        sweepAngle = 270f,
+        useCenter = false,
+        topLeft = Offset(center.x - arcR, center.y - arcR),
+        size = Size(arcR * 2f, arcR * 2f),
+        style = Stroke(width = 2.5f, cap = StrokeCap.Round)
     )
+    // Center Legend pip
     drawCircle(
-        color = Color.White,
-        radius = radius * 0.15f,
+        color = colors.textPrimary,
+        radius = radius * 0.12f,
         center = center
     )
 }
@@ -400,22 +426,25 @@ fun CelebrationDialog(
     onDismiss: () -> Unit,
     onViewCollection: () -> Unit
 ) {
+    val colors = ReFocusTheme.colors
     val badgeName = when (milestone) {
+        0 -> "Seedling"
         7 -> "Focused"
         30 -> "Consistent"
         50 -> "Disciplined"
         100 -> "Master"
         365 -> "Legend"
-        else -> ""
+        else -> "Seedling"
     }
 
     val motivationMsg = when (milestone) {
-        7 -> "The journey has begun. You've taken the hardest first step and unlocked Focused!"
-        30 -> "30 days of consistency. Focus has officially become your Consistent habit."
-        50 -> "50 days reached! Your self-control and willpower are diamond-strong and Disciplined."
-        100 -> "100 days of absolute masterclass discipline. Truly phenomenal Master level!"
-        365 -> "You've achieved what very few people ever do. You are a Legend!"
-        else -> ""
+        0 -> "Welcome to your digital wellbeing journey. You have begun your streak."
+        7 -> "7 days of intentional scrolling. You've established your foundation."
+        30 -> "30 days of consistency. Focusing has become a disciplined daily habit."
+        50 -> "50 days reached. Your boundaries are steady and deliberate."
+        100 -> "100 days of mindful control. A masterclass in digital discipline."
+        365 -> "A full year of intentional attention. Exceptional achievement."
+        else -> "Every tick counts. Continue growing your streak."
     }
 
     Dialog(
@@ -424,122 +453,124 @@ fun CelebrationDialog(
     ) {
         Card(
             modifier = Modifier
-                .fillMaxWidth(0.85f)
+                .fillMaxWidth(0.86f)
                 .wrapContentHeight()
-                .border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(28.dp)),
-            shape = RoundedCornerShape(28.dp),
+                .border(1.dp, colors.border, RoundedCornerShape(20.dp)),
+            shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
-            Box(modifier = Modifier.fillMaxWidth()) {
-                // Confetti/Particle layer in background
-                ConfettiAnimation(modifier = Modifier.matchParentSize())
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // Eyebrow
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "ACHIEVEMENT UNLOCKED",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        letterSpacing = 1.sp
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    
-                    AchievementBadge(
-                        milestone = milestone,
-                        isUnlocked = true,
-                        size = 140.dp
-                    )
-                    
-                    Spacer(modifier = Modifier.height(20.dp))
-                    Text(
-                        text = badgeName,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Black,
-                        color = MaterialTheme.colorScheme.onSurface
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .background(colors.accent, RoundedCornerShape(1.dp))
                     )
                     Text(
-                        text = "$milestone Day Streak",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = "MILESTONE REACHED",
+                        fontFamily = SoraFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.secondary
+                        color = colors.accent,
+                        letterSpacing = 1.2.sp
                     )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = motivationMsg,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 8.dp)
-                    )
-                    Spacer(modifier = Modifier.height(28.dp))
-                    
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                AchievementBadge(
+                    milestone = milestone,
+                    isUnlocked = true,
+                    size = 110.dp
+                )
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Text(
+                    text = badgeName,
+                    fontFamily = SoraFontFamily,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (milestone > 0) "$milestone Day Streak" else "Beginner Level",
+                    fontFamily = SoraFontFamily,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = motivationMsg,
+                    fontFamily = SoraFontFamily,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    lineHeight = 18.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                )
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val historyInteraction = remember { MutableInteractionSource() }
+                    val continueInteraction = remember { MutableInteractionSource() }
+
+                    OutlinedButton(
+                        onClick = onViewCollection,
+                        interactionSource = historyInteraction,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .tactilePress(interactionSource = historyInteraction),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, colors.border)
                     ) {
-                        OutlinedButton(
-                            onClick = onViewCollection,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Collection")
-                        }
-                        Button(
-                            onClick = onDismiss,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Continue")
-                        }
+                        Text(
+                            text = "History",
+                            fontFamily = SoraFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        interactionSource = continueInteraction,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .tactilePress(interactionSource = continueInteraction),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.onAccent
+                        )
+                    ) {
+                        Text(
+                            text = "Continue",
+                            fontFamily = SoraFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
+                        )
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-fun ConfettiAnimation(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "particles")
-    val animProgress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "progress"
-    )
-
-    val confettiColors = listOf(
-        ReFocusColors.accent,
-        ReFocusColors.accentPressed,
-        ReFocusColors.streakFlame,
-        ReFocusColors.success,
-        ReFocusColors.warning
-    )
-
-    Canvas(modifier = modifier) {
-        val width = size.width
-        val height = size.height
-        
-        // Render 24 confetti particles falling/spreading using ReFocus brand palette
-        for (i in 0 until 24) {
-            val seed = i * 23.4f
-            val xPos = (width * 0.5f) + (width * 0.45f * sin(seed) * animProgress)
-            val yPos = (height * 0.4f) + (height * 0.5f * animProgress) - (height * 0.2f * cos(seed))
-            val sizeRadius = 6.dp.toPx() + (3.dp.toPx() * sin(seed + animProgress))
-            
-            drawCircle(
-                color = confettiColors[i % confettiColors.size].copy(alpha = 1f - animProgress),
-                radius = sizeRadius,
-                center = Offset(xPos, yPos)
-            )
         }
     }
 }

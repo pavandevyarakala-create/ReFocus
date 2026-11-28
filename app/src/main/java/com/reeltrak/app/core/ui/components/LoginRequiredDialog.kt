@@ -39,9 +39,10 @@ import com.reeltrak.app.core.ui.theme.ReFocusTheme
 @Composable
 fun LoginRequiredDialog(
     onDismiss: () -> Unit,
-    onLoginAndContinue: () -> Unit
+    onLoginAndContinue: () -> Unit,
+    darkTheme: Boolean = androidx.compose.foundation.isSystemInDarkTheme()
 ) {
-    ReFocusBrandTheme(darkTheme = false) {
+    ReFocusBrandTheme(darkTheme = darkTheme) {
         val colors = ReFocusTheme.colors
         val containerShape = RoundedCornerShape(24.dp)
 

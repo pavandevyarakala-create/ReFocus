@@ -38,23 +38,23 @@ enum class LockedFeature(
     ANALYTICS(
         title = "Analytics",
         icon = Icons.Outlined.BarChart,
-        subtitle = "Detailed Usage Insights & Trends",
-        description = "Deepen your focus awareness with historical averages, lifetime metrics, and day-to-day distribution charts.",
+        subtitle = "Detailed Usage Insights",
+        description = "Understand your scrolling habits with daily averages, lifetime metrics, and weekly activity charts.",
         highlights = listOf(
-            "Lifetime reels watched & daily rolling averages",
-            "Weekly activity trends and hourly distribution",
-            "Highest single day & historical focus comparisons"
+            "Lifetime reels watched and daily rolling averages",
+            "Weekly activity patterns and trends",
+            "Highest single day and historical comparisons"
         )
     ),
     CALENDAR(
         title = "Calendar & Streaks",
         icon = Icons.Outlined.DateRange,
-        subtitle = "Discipline Streaks & Habit Calendar",
-        description = "Build unstoppable discipline by protecting your daily limits and tracking continuous streaks over time.",
+        subtitle = "Streaks and Habit Calendar",
+        description = "Track your daily consistency, build streaks, and celebrate steady progress over time.",
         highlights = listOf(
-            "Full monthly discipline calendar & habit grid",
-            "Continuous focus streaks & milestone tracking",
-            "Exclusive achievement badges (7, 30, 50, 100, 365 Days)"
+            "Full monthly habit calendar and activity grid",
+            "Continuous focus streaks and milestone tracking",
+            "Achievement badges (7, 30, 50, 100, 365 Days)"
         )
     )
 }
@@ -66,7 +66,7 @@ enum class LockedFeature(
  *
  * CRITICAL ACCESS & PRIVACY RULE:
  * This composable receives ZERO analytics or calendar data and triggers ZERO repository/network fetches.
- * It strictly displays an intentional, premium upgrade invitation adhering to the Re:Focus Light aesthetic.
+ * It strictly displays an intentional, premium upgrade invitation adhering to the Ticks Light aesthetic.
  */
 @Composable
 fun LockedFeatureScreen(
@@ -81,178 +81,182 @@ fun LockedFeatureScreen(
         modifier = modifier.fillMaxSize(),
         color = ReFocusColors.background
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(
+                        start = 24.dp,
+                        end = 24.dp,
+                        top = ReFocusTheme.Dimens.TopBarContentTopOffset,
+                        bottom = 24.dp
+                    ),
+                verticalArrangement = Arrangement.SpaceBetween,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Header Row
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text(
-                        text = feature.title,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = colors.textPrimary
-                    )
-
-                    // Subdued Locked Badge
+                    // Feature Hero Container
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(colors.surfaceElevated)
-                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .fillMaxWidth()
+                            .shadow(
+                                elevation = 2.dp,
+                                shape = containerShape,
+                                ambientColor = colors.shadowAmbient,
+                                spotColor = colors.shadowSpot
+                            )
+                            .clip(containerShape)
+                            .background(colors.surface)
+                            .border(specularBorder(strokeWidth = 1.dp, shape = containerShape), containerShape)
+                            .padding(24.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Lock,
-                                contentDescription = null,
-                                tint = colors.accent,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "PREMIUM",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.8.sp,
-                                color = colors.textSecondary
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(28.dp))
-
-                // Feature Hero Container
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .shadow(
-                            elevation = 2.dp,
-                            shape = containerShape,
-                            ambientColor = colors.shadowAmbient,
-                            spotColor = colors.shadowSpot
-                        )
-                        .clip(containerShape)
-                        .background(colors.surface)
-                        .border(specularBorder(strokeWidth = 1.dp, shape = containerShape), containerShape)
-                        .padding(24.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        // Icon Disk with subtle accent aura
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clip(CircleShape)
-                                .background(colors.accentSoft)
-                                .border(1.dp, colors.accent.copy(alpha = 0.35f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = feature.icon,
-                                contentDescription = null,
-                                tint = colors.accentDark,
-                                modifier = Modifier.size(32.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(18.dp))
-
-                        Text(
-                            text = feature.subtitle,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center,
-                            color = colors.textPrimary
-                        )
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Text(
-                            text = feature.description,
-                            style = MaterialTheme.typography.bodyMedium,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 22.sp,
-                            color = colors.textSecondary
-                        )
-
-                        Spacer(modifier = Modifier.height(24.dp))
-
-                        // Highlight checklist
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            feature.highlights.forEach { highlight ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(20.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.accentSoft),
-                                        contentAlignment = Alignment.Center
+                            // Subdued Premium Pill inside Card
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.accentSoft)
+                                    .border(1.dp, colors.accent.copy(alpha = 0.25f), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = null,
+                                        tint = colors.accentText,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Ticks Premium",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.accentText
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(18.dp))
+
+                            // Icon Disk with subtle accent aura
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accentSoft)
+                                    .border(1.dp, colors.accent.copy(alpha = 0.35f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = feature.icon,
+                                    contentDescription = null,
+                                    tint = colors.accentText,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(18.dp))
+
+                            Text(
+                                text = feature.subtitle,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                color = colors.textPrimary
+                            )
+
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            Text(
+                                text = feature.description,
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center,
+                                lineHeight = 22.sp,
+                                color = colors.textSecondary
+                            )
+
+                            Spacer(modifier = Modifier.height(24.dp))
+
+                            // Highlight checklist
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                feature.highlights.forEach { highlight ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = null,
-                                            tint = colors.accentDark,
-                                            modifier = Modifier.size(13.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.accentSoft),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = colors.accentText,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Text(
+                                            text = highlight,
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                                            fontWeight = FontWeight.Medium,
+                                            color = colors.textPrimary
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Text(
-                                        text = highlight,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colors.textPrimary
-                                    )
                                 }
                             }
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                // Bottom Action Area
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    ReFocusFloatingPillCta(
+                        text = "Unlock with Premium",
+                        icon = Icons.Default.Lock,
+                        onClick = onUpgradeClick,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "7-day intro access for ₹2 • Cancel anytime",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textMuted,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
-
-            // Bottom Action Area
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                ReFocusFloatingPillCta(
-                    text = "UNLOCK WITH PREMIUM",
-                    icon = Icons.Default.Lock,
-                    onClick = onUpgradeClick,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Includes 7-Day Free Trial • Cancel anytime",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textMuted
-                )
-            }
+            ReFocusTopBar(
+                title = feature.title,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(
+                        start = ReFocusTheme.Dimens.TopBarHorizontalMargin,
+                        end = ReFocusTheme.Dimens.TopBarHorizontalMargin,
+                        top = ReFocusTheme.Dimens.TopBarTopMargin
+                    )
+            )
         }
     }
 }
